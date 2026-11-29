@@ -29,6 +29,11 @@
         <td>Yes</td><td>No</td>
       </row>
       <row>
+        <td>1 bit black and white (note 3)</td>
+        <td><icode>ifBinary</icode></td>
+        <td>Yes</td><td>Yes</td>
+      </row>
+      <row>
         <td>4 bit indexed</td>
         <td><icode>ifIndex8</icode></td>
         <td>Yes</td><td>No</td>
@@ -93,8 +98,17 @@
     <note>
       1) Many image viewers and image editing programs do not support
       these 16 bit formats and treat them as X1R5G5B5 format.<br/>
-      2) Alpha channels in BMP files are often ignored by some (many) viewers/editors.
+      2) Alpha channels in BMP files are often ignored by some (many) viewers/editors.<br/>
+      3) Saved with palette black (0) and white (1). 1 bit images whose palette
+      is black and white (in either order) are loaded as <icode>ifBinary</icode>,
+      others as <icode>ifIndex8</icode>.
     </note>
+
+    <par>
+      Physical pixel size (resolution) is loaded to and saved from metadata
+      (pixels per meter fields of the header). When it is not
+      in the metadata for saving, the fields are 0 (not specified).
+    </par>
 
     <par>
       When working with Bitmap files you can find useful some options
