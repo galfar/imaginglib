@@ -118,6 +118,8 @@ type
     procedure TestRleWithoutImageSize;
     procedure TestUnsupportedCompression;
     procedure TestColorsUsedOverPaletteSize;
+    procedure TestResolution;
+    procedure TestBinary;
   end;
 
   { PNG: data formats, filters, interlacing, image data in more chunks,
@@ -1555,6 +1557,141 @@ begin
         CheckEquals(Int64(Image.Palette[J].Color), Int64(FImage.Palette[J].Color),
                     Format('Palette entry %d with %u colors', [J, ColorCounts[I]]));
     end;
+  finally
+    Stream.Free;
+    FreeImage(Image);
+  end;
+end;
+
+procedure TTestBitmap.TestResolution;
+var
+  Stream: TMemoryStream;
+  XDpi, YDpi: Double;
+  XPels, YPels: Int32;
+
+  procedure ReadPels;
+  begin
+    Stream.Position := 38;
+    Stream.ReadBuffer(XPels, SizeOf(XPels));
+    Stream.ReadBuffer(YPels, SizeOf(YPels));
+    Stream.Position := 0;
+  end;
+
+begin
+  Stream := TMemoryStream.Create;
+  try
+    NewImage(8, 4, ifR8G8B8, FImage);
+
+    // Resolution from metadata is written as pixels per meter and loaded back
+    GlobalMetadata.SetPhysicalPixelSize(ruDpi, 300, 150, True);
+    CheckTrue(SaveImageToStream('bmp', Stream, FImage), 'Image is saved');
+    ReadPels;
+    CheckEquals(11811, XPels, 'X pixels per meter');
+    CheckEquals(5906, YPels, 'Y pixels per meter');
+    FreeImage(FImage);
+    CheckTrue(LoadImageFromStream(Stream, FImage), 'Image is loaded');
+    CheckTrue(GlobalMetadata.GetPhysicalPixelSize(ruDpi, XDpi, YDpi), 'Resolution is loaded');
+    // Whole pixels per meter: 1 of them is 0.0254 dpi
+    CheckEquals(300, XDpi, 0.02, 'X dpi');
+    CheckEquals(150, YDpi, 0.02, 'Y dpi');
+
+    // Without metadata the fields are 0 (not specified), loading gives no resolution
+    GlobalMetadata.ClearMetaItemsForSaving;
+    Stream.Clear;
+    CheckTrue(SaveImageToStream('bmp', Stream, FImage), 'Image without resolution is saved');
+    ReadPels;
+    CheckEquals(0, XPels, 'X pixels per meter not specified');
+    CheckEquals(0, YPels, 'Y pixels per meter not specified');
+    FreeImage(FImage);
+    CheckTrue(LoadImageFromStream(Stream, FImage), 'Image without resolution is loaded');
+    CheckFalse(GlobalMetadata.GetPhysicalPixelSize(ruDpi, XDpi, YDpi), 'No resolution is loaded');
+  finally
+    GlobalMetadata.ClearMetaItemsForSaving;
+    Stream.Free;
+  end;
+end;
+
+procedure TTestBitmap.TestBinary;
+const
+  Width = 37;
+  Height = 5;
+  WidthBytes = (Width + 7) div 8;
+  RowBytes = 8; // aligned to 4 bytes
+var
+  Image: TImageData;
+  Stream: TMemoryStream;
+  X, Y: Integer;
+  BitCount: Word;
+
+  function IsWhite(X, Y: Integer): Boolean;
+  begin
+    Result := (X * 3 + Y) mod 5 < 2;
+  end;
+
+  { Inverted palette needs inverted bits for the same image, InvertBits
+    switches them between the two.}
+  procedure WritePalette(Color0, Color1: UInt32; InvertBits: Boolean);
+  var
+    X: Integer;
+    B: Byte;
+  begin
+    Stream.Position := 54;
+    Stream.WriteBuffer(Color0, SizeOf(Color0));
+    Stream.WriteBuffer(Color1, SizeOf(Color1));
+    if InvertBits then
+      for X := 0 to Height * RowBytes - 1 do
+      begin
+        Stream.Position := 62 + X;
+        Stream.ReadBuffer(B, 1);
+        B := not B;
+        Stream.Position := 62 + X;
+        Stream.WriteBuffer(B, 1);
+      end;
+    Stream.Position := 0;
+    FreeImage(FImage);
+  end;
+
+begin
+  InitImage(Image);
+  Stream := TMemoryStream.Create;
+  try
+    NewImage(Width, Height, ifBinary, Image);
+    for Y := 0 to Height - 1 do
+      for X := 0 to Width - 1 do
+        if IsWhite(X, Y) then
+          PBuffer(Image.Bits)[Y * WidthBytes + X div 8] :=
+            PBuffer(Image.Bits)[Y * WidthBytes + X div 8] or ($80 shr (X mod 8));
+
+    CheckTrue(SaveImageToStream('bmp', Stream, Image), 'Image is saved');
+    Stream.Position := 28;
+    Stream.ReadBuffer(BitCount, SizeOf(BitCount));
+    CheckEquals(1, BitCount, 'Saved with 1 bit per pixel');
+    CheckEquals(14 + 40 + 2 * 4 + Height * RowBytes, Stream.Size, 'File size');
+
+    // Black and white palette: loaded back as binary
+    Stream.Position := 0;
+    CheckTrue(LoadImageFromStream(Stream, FImage), 'Image is loaded');
+    CheckEquals(Width, FImage.Width, 'Width');
+    CheckEquals(Height, FImage.Height, 'Height');
+    CheckTrue(FImage.Format = ifBinary, 'Loaded as Binary');
+    CheckTrue(CompareMem(Image.Bits, FImage.Bits, Image.Size), 'Loaded pixels');
+
+    // White and black palette: binary too, bits past the width stay 0
+    WritePalette($00FFFFFF, $00000000, True);
+    CheckTrue(LoadImageFromStream(Stream, FImage), 'Inverted image is loaded');
+    CheckTrue(FImage.Format = ifBinary, 'Inverted loaded as Binary');
+    CheckTrue(CompareMem(Image.Bits, FImage.Bits, Image.Size), 'Inverted loaded pixels');
+
+    // Other colors: 8 bit indexed
+    WritePalette($00000000, $00FF0000, True);
+    CheckTrue(LoadImageFromStream(Stream, FImage), 'Colored image is loaded');
+    CheckTrue(FImage.Format = ifIndex8, 'Colored loaded as Index8');
+    CheckEquals(Int64($FF000000), Int64(FImage.Palette[0].Color), 'Palette entry 0');
+    CheckEquals(Int64($FFFF0000), Int64(FImage.Palette[1].Color), 'Palette entry 1');
+    for Y := 0 to Height - 1 do
+      for X := 0 to Width - 1 do
+        CheckEquals(Ord(IsWhite(X, Y)), PBuffer(FImage.Bits)[Y * Width + X],
+                    Format('Pixel [%d, %d]', [X, Y]));
   finally
     Stream.Free;
     FreeImage(Image);

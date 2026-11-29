@@ -25,7 +25,9 @@ type
   { Class for loading and saving Windows Bitmap images.
     It can load/save 8bit indexed, 16, 24, 32 bit RGB or ARGB
     images with or without RLE compression. It can also load 1/4 bit
-    indexed images and OS2 bitmaps.}
+    indexed images (as 8bit indexed) and OS2 bitmaps. 1bit images with
+    black and white palette are loaded and saved as ifBinary. Physical pixel
+    size (resolution) is read from and written to metadata.}
   TBitmapFileFormat = class(TImageFileFormat)
   protected
     FUseRLE: LongBool;
@@ -48,7 +50,7 @@ implementation
 const
   SBitmapFormatName = 'Windows Bitmap Image';
   SBitmapMasks =      '*.bmp,*.dib';
-  BitmapSupportedFormats: TImageFormats = [ifIndex8, ifA1R5G5B5, ifA4R4G4B4,
+  BitmapSupportedFormats: TImageFormats = [ifBinary, ifIndex8, ifA1R5G5B5, ifA4R4G4B4,
     ifR5G6B5, ifR8G8B8, ifA8R8G8B8, ifX1R5G5B5, ifX4R4G4B4, ifX8R8G8B8];
   BitmapDefaultRLE = True;  
 
@@ -136,8 +138,9 @@ var
   BF: TBitmapFileHeader;
   BI: TBitmapInfoHeader;
   BC: TBitmapCoreHeader;
-  IsOS2: Boolean;
-  PalRGB: PPalette24;
+  IsOS2, IsBinary, IsInverted: Boolean;
+  Pal: array[0..255] of TColor32Rec;
+  PalRGB: array[0..255] of TColor24Rec;
   I, FPalSize, HeaderSize, AlignedWidthBytes, WidthBytes: LongInt;
   AlignedSize: NativeInt;
   StartPos: Int64;
@@ -187,6 +190,42 @@ var
           end;
       end;
     end;
+  end;
+
+  { Pixels of 1bit bitmaps with black and white palette are copied to
+    ifBinary rows (1 is white there), bits past the width are cleared.}
+  procedure CopyBinary;
+  var
+    X, Y: Integer;
+    BinaryWidthBytes: Integer;
+    LastMask: Byte;
+    Src, Dst: PByte;
+  begin
+    with Images[0] do
+    begin
+      BinaryWidthBytes := (Width + 7) div 8;
+      LastMask := Byte($FF00 shr (((Width - 1) and 7) + 1));
+
+      for Y := 0 to Height - 1 do
+      begin
+        Src := @PBuffer(Data)[PtrInt(Y) * AlignedWidthBytes];
+        Dst := @PBuffer(Bits)[PtrInt(Y) * BinaryWidthBytes];
+        if IsInverted then
+        begin
+          for X := 0 to BinaryWidthBytes - 1 do
+            PBuffer(Dst)[X] := not PBuffer(Src)[X];
+        end
+        else
+          Move(Src^, Dst^, BinaryWidthBytes);
+
+        PBuffer(Dst)[BinaryWidthBytes - 1] := PBuffer(Dst)[BinaryWidthBytes - 1] and LastMask;
+      end;
+    end;
+  end;
+
+  function IsColor(const C: TColor32Rec; Value: Byte): Boolean;
+  begin
+    Result := (C.R = Value) and (C.G = Value) and (C.B = Value);
   end;
 
   procedure LoadRLE4;
@@ -430,8 +469,55 @@ begin
     if (BI.Compression = BI_BITFIELDS) and (BI.Size = V3InfoHeaderSize) then
       Read(Handle, @BI.RedMask, SizeOf(BI.RedMask) * 3);
 
+    // Palette reading, before the image is created: 1bit images with black
+    // and white palette are loaded as ifBinary
+    FillChar(Pal, SizeOf(Pal), 0);
+    FPalSize := 0;
+    if BI.BitCount <= 8 then
+    begin
+      // Seek to the beginning of palette
+      Seek(Handle, StartPos + SizeOf(TBitmapFileHeader) + LongInt(BI.Size),
+        smFromBeginning);
+      FPalSize := 1 shl BI.BitCount;
+      if IsOS2 then
+      begin
+        // OS/2 type
+        Read(Handle, @PalRGB, FPalSize * SizeOf(TColor24Rec));
+        for I := 0 to FPalSize - 1 do
+        begin
+          Pal[I].R := PalRGB[I].R;
+          Pal[I].G := PalRGB[I].G;
+          Pal[I].B := PalRGB[I].B;
+        end;
+      end
+      else
+      begin
+        // Windows type, more colors than the bit count allows are not read
+        // (image data are found by offset from the header anyway)
+        if (BI.ClrUsed > 0) and (BI.ClrUsed < UInt32(FPalSize)) then
+          FPalSize := BI.ClrUsed;
+        Read(Handle, @Pal, FPalSize * SizeOf(TColor32Rec));
+      end;
+      for I := 0 to High(Pal) do
+        Pal[I].A := $FF;
+    end;
+
+    IsBinary := False;
+    IsInverted := False;
+    if (BI.BitCount = 1) and (FPalSize = 2) then
+    begin
+      IsBinary := IsColor(Pal[0], 0) and IsColor(Pal[1], 255);
+      IsInverted := IsColor(Pal[0], 255) and IsColor(Pal[1], 0);
+      IsBinary := IsBinary or IsInverted;
+    end;
+
     case BI.BitCount of
-      1, 4, 8: Format := ifIndex8;
+      1:
+        if IsBinary then
+          Format := ifBinary
+        else
+          Format := ifIndex8;
+      4, 8: Format := ifIndex8;
       16:
         if BI.RedMask = $0F00 then
           // Set XRGB4 or ARGB4 according to value of alpha mask
@@ -447,48 +533,18 @@ begin
       32: Format := ifA8R8G8B8; // As with R5G5B5 there is alpha check later 
     end;
 
+    // Physical pixel size, 0 means it is not specified (OS/2 1.x header has
+    // no such fields, they stay 0)
+    if (BI.XPelsPerMeter > 0) and (BI.YPelsPerMeter > 0) then
+      FMetadata.SetPhysicalPixelSize(ruDpm, BI.XPelsPerMeter, BI.YPelsPerMeter);
+
     NewImage(BI.Width, Abs(BI.Height), Format, Images[0]);
     Info := GetFormatInfo(Format);
     WidthBytes := Width * Info.BytesPerPixel;
     AlignedWidthBytes := (((Width * BI.BitCount) + 31) shr 5) * 4;
     AlignedSize := NativeInt(Height) * AlignedWidthBytes;
-
-    // Palette settings and reading
-    if BI.BitCount <= 8 then
-    begin
-      // Seek to the beginning of palette
-      Seek(Handle, StartPos + SizeOf(TBitmapFileHeader) + LongInt(BI.Size),
-        smFromBeginning);
-      if IsOS2 then
-      begin
-        // OS/2 type
-        FPalSize := 1 shl BI.BitCount;
-        GetMem(PalRGB, FPalSize * SizeOf(TColor24Rec));
-        try
-          Read(Handle, PalRGB, FPalSize * SizeOf(TColor24Rec));
-          for I := 0 to FPalSize - 1 do
-          with PalRGB[I] do
-          begin
-            Palette[I].R := R;
-            Palette[I].G := G;
-            Palette[I].B := B;
-          end;
-        finally
-          FreeMemNil(PalRGB);
-        end;
-      end
-      else
-      begin
-        // Windows type, more colors than the bit count allows are not read
-        // (image data are found by offset from the header anyway)
-        FPalSize := 1 shl BI.BitCount;
-        if (BI.ClrUsed > 0) and (BI.ClrUsed < UInt32(FPalSize)) then
-          FPalSize := BI.ClrUsed;
-        Read(Handle, Palette, FPalSize * SizeOf(TColor32Rec));
-      end;
-      for I := 0 to Info.PaletteEntries - 1 do
-        Palette[I].A := $FF;
-    end;
+    if Format = ifIndex8 then
+      Move(Pal, Palette^, Info.PaletteEntries * SizeOf(TColor32Rec));
 
     // Seek to the beginning of image bits
     Seek(Handle, StartPos + LongInt(BF.Offset), smFromBeginning);
@@ -522,10 +578,14 @@ begin
 
     if BI.BitCount < 8 then
     begin
-      // 1 and 4 bpp images are supported only for loading which is now
-      // so we now convert them to 8bpp (and unalign scanlines).
+      // 1 and 4 bpp indexed images are converted to 8bpp (and scanlines
+      // unaligned), black and white ones only unaligned
       case BI.BitCount of
-        1: Convert1To8(Data, Bits, Width, Height, AlignedWidthBytes, False);
+        1:
+          if IsBinary then
+            CopyBinary
+          else
+            Convert1To8(Data, Bits, Width, Height, AlignedWidthBytes, False);
         4:
           begin
             // RLE4 bitmaps are translated to 8bit during RLE decoding
@@ -533,8 +593,6 @@ begin
                Convert4To8(Data, Bits, Width, Height, AlignedWidthBytes, False);
           end;
       end;
-      // Enlarge palette
-      ReallocMem(Palette, Info.PaletteEntries * SizeOf(TColor32Rec));
     end;
 
     Result := True;
@@ -554,6 +612,17 @@ var
   Info: TImageFormatInfo;
   ImageToSave: TImageData;
   MustBeFreed: Boolean;
+  XRes, YRes: Double;
+  BinaryPalette: array[0..1] of TColor32Rec;
+
+  function PelsPerMeter(Value: Double): Int32;
+  begin
+    // 0 (not specified) for values that do not fit the field (also NaN)
+    if (Value >= 0.5) and (Value < High(Int32)) then
+      Result := Round(Value)
+    else
+      Result := 0;
+  end;
 
   procedure SaveRLE8;
   const
@@ -676,9 +745,17 @@ begin
     BI.Width := Width;
     BI.Height := Height;
     BI.Planes := 1;
-    BI.BitCount := Info.BytesPerPixel * 8;
-    BI.XPelsPerMeter := 2835; // 72 dpi
-    BI.YPelsPerMeter := 2835; // 72 dpi
+    if Format = ifBinary then
+      BI.BitCount := 1
+    else
+      BI.BitCount := Info.BytesPerPixel * 8;
+
+    // Physical pixel size from metadata, left 0 (not specified) without it
+    if FMetadata.GetPhysicalPixelSize(ruDpm, XRes, YRes, True) then
+    begin
+      BI.XPelsPerMeter := PelsPerMeter(XRes);
+      BI.YPelsPerMeter := PelsPerMeter(YRes);
+    end;
 
     // Set compression. Size of RLE8 data is a 32-bit header field, images
     // whose data could exceed it are saved uncompressed. RLE8 takes at most
@@ -723,8 +800,14 @@ begin
       if BI.Size = V3InfoHeaderSize then
         Write(Handle, @BI.RedMask, SizeOf(BI.RedMask) * 3);
     end;
-    // Write palette
-    if Palette <> nil then
+    // Write palette, binary images have bit 0 black and 1 white
+    if Format = ifBinary then
+    begin
+      BinaryPalette[0].Color := $00000000;
+      BinaryPalette[1].Color := $00FFFFFF;
+      Write(Handle, @BinaryPalette, SizeOf(BinaryPalette));
+    end
+    else if Palette <> nil then
       Write(Handle, Palette, Info.PaletteEntries * SizeOf(TColor32Rec));
 
     BF.Offset := Tell(Handle) - StartPos;
@@ -732,9 +815,14 @@ begin
     if BI.Compression <> BI_RLE8 then
     begin
       // Save uncompressed data, scanlines must be filled with pad bytes
-      // to be multiples of 4, save as bottom-up (Windows native) bitmap
+      // to be multiples of 4, save as bottom-up (Windows native) bitmap.
+      // Rows of binary images are whole bytes with the first pixel in the
+      // highest bit, like in BMP.
       Pad := 0;
-      WidthBytes := Width * Info.BytesPerPixel;
+      if Format = ifBinary then
+        WidthBytes := (Width + 7) div 8
+      else
+        WidthBytes := Width * Info.BytesPerPixel;
       PadSize := ((Width * BI.BitCount + 31) div 32) * 4 - WidthBytes;
 
       for I := Height - 1 downto 0 do
