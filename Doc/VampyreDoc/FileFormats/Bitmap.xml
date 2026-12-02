@@ -105,6 +105,13 @@
     </note>
 
     <par>
+      Other 16 and 32 bit layouts given by bit masks (BGR order, ...) with
+      channels of up to 8 bits are loaded as <icode>ifX8R8G8B8</icode> or
+      <icode>ifA8R8G8B8</icode>. Wider channels (10 bits per channel, ...) and
+      masks that are not contiguous or overlap are refused.
+    </par>
+
+    <par>
       Physical pixel size (resolution) is loaded to and saved from metadata
       (pixels per meter fields of the header). When it is not
       in the metadata for saving, the fields are 0 (not specified).
