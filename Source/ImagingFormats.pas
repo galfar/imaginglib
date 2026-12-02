@@ -1126,26 +1126,38 @@ begin
   PF.BRecDiv := Channels[3].RecDiv;
 end;
 
+{ Returns X / 255 rounded to the nearest integer, the same as (X + 127) div 255
+  for X up to 65535, without a division.}
+function RoundDiv255(X: UInt32): UInt32; {$IFDEF USE_INLINE}inline;{$ENDIF}
+begin
+  Inc(X, 128);
+  Result := (X + X shr 8) shr 8;
+end;
+
 function PFSetARGB(const PF: TPixelFormatInfo; A, R, G, B: Byte): TColor32;
 {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
+  // Rounded to the nearest value of the channel (V * RecDiv / 255 is never
+  // exactly half way), masks give 0 for empty channels
   with PF do
     Result :=
-      (A shl ABitCount shr 8 shl AShift) or
-      (R shl RBitCount shr 8 shl RShift) or
-      (G shl GBitCount shr 8 shl GShift) or
-      (B shl BBitCount shr 8 shl BShift);
+      (RoundDiv255(A * ARecDiv) shl AShift and ABitMask) or
+      (RoundDiv255(R * RRecDiv) shl RShift and RBitMask) or
+      (RoundDiv255(G * GRecDiv) shl GShift and GBitMask) or
+      (RoundDiv255(B * BRecDiv) shl BShift and BBitMask);
 end;
 
 procedure PFGetARGB(const PF: TPixelFormatInfo; Color: TColor32;
   var A, R, G, B: Byte); {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
+  // Rounded to the nearest 8-bit value (V * 255 / RecDiv is never exactly
+  // half way, RecDiv is odd)
   with PF do
   begin
-    A := (Color and ABitMask shr AShift) * 255 div ARecDiv;
-    R := (Color and RBitMask shr RShift) * 255 div RRecDiv;
-    G := (Color and GBitMask shr GShift) * 255 div GRecDiv;
-    B := (Color and BBitMask shr BShift) * 255 div BRecDiv;
+    A := ((Color and ABitMask shr AShift) * 255 + ARecDiv shr 1) div ARecDiv;
+    R := ((Color and RBitMask shr RShift) * 255 + RRecDiv shr 1) div RRecDiv;
+    G := ((Color and GBitMask shr GShift) * 255 + GRecDiv shr 1) div GRecDiv;
+    B := ((Color and BBitMask shr BShift) * 255 + BRecDiv shr 1) div BRecDiv;
   end;
 end;
 
