@@ -1796,11 +1796,11 @@ var
     for Y := 0 to Height - 1 do
       for X := 0 to Width - 1 do
       begin
-        // Channels scaled to 8 bits, alpha opaque without its mask
+        // Channels scaled to nearest 8-bit value, alpha opaque without its mask
         Expected[3] := 255;
         for I := 0 to High(Masks) do
           if Masks[I] <> 0 then
-            Expected[I] := Integer(ChannelValue(X, Y, I, Masks[I], Shift) * 255 div (Masks[I] shr Shift));
+            Expected[I] := Round(ChannelValue(X, Y, I, Masks[I], Shift) * 255 / (Masks[I] shr Shift));
         Pixel := PColor32RecBuffer(FImage.Bits)[Y * Width + X];
         CheckEquals(Expected[0], Pixel.R, Format('%s: red of pixel [%d, %d]', [Msg, X, Y]));
         CheckEquals(Expected[1], Pixel.G, Format('%s: green of pixel [%d, %d]', [Msg, X, Y]));

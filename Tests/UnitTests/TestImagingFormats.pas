@@ -27,6 +27,7 @@ type
     procedure TestInvalidFormats;
     procedure TestInfoConsistency;
     procedure TestPixelFormatFromMasks;
+    procedure TestPixelFormatRounding;
   end;
 
   TTestPixelsSize = class(TImagingTestCase)
@@ -162,12 +163,13 @@ begin
     CheckTrue(CompareMem(@PF, Info.PixelFormat, SizeOf(PF)), 'Pixel format of ' + GetFormatName(Fmt));
   end;
 
-  // Blue in the highest bits: R 31 of 31, G 32 of 63, B 10 of 31
+  // Blue in the highest bits: R 31 of 31, G 32 of 63 (129.5 rounds to 130),
+  // B 10 of 31
   CheckTrue(PixelFormatFromMasks(0, $001F, $07E0, $F800, PF), 'BGR 565');
   CheckEquals(11, PF.BShift, 'Blue shift');
   CheckEquals(5, PF.BBitCount, 'Blue bit count');
   CheckEquals(0, PF.RShift, 'Red shift');
-  CheckEquals(Int64($00FF8152), Int64(PFGetColor32(PF, 31 or (32 shl 5) or (10 shl 11))), 'Decoded color');
+  CheckEquals(Int64($00FF8252), Int64(PFGetColor32(PF, 31 or (32 shl 5) or (10 shl 11))), 'Decoded color');
   // Other bits of the value do not leak into channels
   CheckTrue(PixelFormatFromMasks($000000FF, $0000FF00, $00FF0000, $FF000000, PF), 'BGRA 8888');
   CheckEquals(Int64($11443322), Int64(PFGetColor32(PF, $22334411)), 'Decoded BGRA color');
@@ -176,6 +178,99 @@ begin
   CheckFalse(PixelFormatFromMasks(0, $3FF00000, $000FFC00, $000003FF, PF), 'Channels over 8 bits');
   CheckFalse(PixelFormatFromMasks(0, $00FF00FF, $0000FF00, $FF000000, PF), 'Not contiguous mask');
   CheckFalse(PixelFormatFromMasks($FF000000, $00FFFF00, $0000FF00, $000000FF, PF), 'Overlapping masks');
+end;
+
+procedure TTestFormatInfos.TestPixelFormatRounding;
+var
+  Fmt: TImageFormat;
+  Info: TImageFormatInfo;
+  Image: TImageData;
+  V: Integer;
+  Color: TColor32Rec;
+  Packed32: UInt32;
+
+  procedure CheckChannel(Mask: UInt32; Shift, Count: Byte; const Channel: string);
+  var
+    MaxValue: Integer;
+  begin
+    if Count = 0 then
+      Exit;
+    MaxValue := (1 shl Count) - 1;
+    CheckEquals(Round(V * MaxValue / 255), Integer((Packed32 and Mask) shr Shift),
+                Format('%s of %s from %d', [Channel, GetFormatName(Fmt), V]));
+  end;
+
+  procedure CheckDecoded(Mask: UInt32; Shift, Count, Actual: Byte; const Channel: string);
+  var
+    MaxValue, Value, Expected: Integer;
+  begin
+    if Count = 0 then
+      Exit;
+    MaxValue := (1 shl Count) - 1;
+    Value := (Packed32 and Mask) shr Shift;
+    Expected := Round(Value * 255 / MaxValue);
+    // Called for every pixel value, message is made only for a failure
+    if Actual <> Expected then
+      Fail(Format('%s of %s pixel %x: expected %d, got %d',
+                  [Channel, GetFormatName(Fmt), Packed32, Expected, Actual]));
+  end;
+
+begin
+  // 8-bit channels are stored as the nearest value of packed channels and
+  // packed channels are read as the nearest 8-bit value
+  InitImage(Image);
+  try
+    for Fmt := Low(TImageFormat) to High(TImageFormat) do
+    begin
+      if not IsImageFormatValid(Fmt) or (Fmt = ifDefault) then
+        Continue;
+      GetImageFormatInfo(Fmt, Info);
+      if not Info.UsePixelFormat then
+        Continue;
+
+      CheckTrue(NewImage(1, 1, Fmt, Image), 'NewImage ' + GetFormatName(Fmt));
+      for V := 0 to 255 do
+      begin
+        Color.A := V;
+        Color.R := V;
+        Color.G := V;
+        Color.B := V;
+        SetPixel32(Image, 0, 0, Color);
+        if Info.BytesPerPixel = 1 then
+          Packed32 := PByte(Image.Bits)^
+        else
+          Packed32 := PWord(Image.Bits)^;
+
+        with Info.PixelFormat^ do
+        begin
+          CheckChannel(ABitMask, AShift, ABitCount, 'Alpha');
+          CheckChannel(RBitMask, RShift, RBitCount, 'Red');
+          CheckChannel(GBitMask, GShift, GBitCount, 'Green');
+          CheckChannel(BBitMask, BShift, BBitCount, 'Blue');
+        end;
+      end;
+
+      for V := 0 to (1 shl (8 * Info.BytesPerPixel)) - 1 do
+      begin
+        Packed32 := V;
+        if Info.BytesPerPixel = 1 then
+          PByte(Image.Bits)^ := V
+        else
+          PWord(Image.Bits)^ := V;
+        Color := GetPixel32(Image, 0, 0);
+
+        with Info.PixelFormat^ do
+        begin
+          CheckDecoded(ABitMask, AShift, ABitCount, Color.A, 'Alpha');
+          CheckDecoded(RBitMask, RShift, RBitCount, Color.R, 'Red');
+          CheckDecoded(GBitMask, GShift, GBitCount, Color.G, 'Green');
+          CheckDecoded(BBitMask, BShift, BBitCount, Color.B, 'Blue');
+        end;
+      end;
+    end;
+  finally
+    FreeImage(Image);
+  end;
 end;
 
 { TTestPixelsSize }
