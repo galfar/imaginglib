@@ -171,6 +171,15 @@ function PaletteIsGrayScale(Palette: PPalette32; PaletteEntries: Integer): Boole
 { Returns True if Format is valid image data format identifier.}
 function IsImageFormatValid(Format: TImageFormat): Boolean;
 
+{ Makes pixel format info for pixels described by bit masks of channels
+  (as given in DDS or BMP files). Returns False when the masks cannot be
+  described by it: a mask is not contiguous or has more than 8 bits, or
+  masks overlap. Empty masks are allowed (channel is 0 when decoded).}
+function PixelFormatFromMasks(ABitMask, RBitMask, GBitMask, BBitMask: UInt32;
+                              out PF: TPixelFormatInfo): Boolean;
+{ Decodes pixel in given pixel format to 32bit ARGB color.}
+function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32; {$IFDEF USE_INLINE}inline;{$ENDIF}
+
 { Converts 16bit half floating point value to 32bit Single.}
 function HalfToFloat(Half: THalfFloat): Single;
 { Converts 32bit Single to 16bit half floating point.}
@@ -1020,47 +1029,101 @@ end;
 
 { Internal unit helper functions }
 
+{ Pixel format of channels in ARGB order (blue in the lowest bits) with
+  given bit counts.}
 function PixelFormat(ABitCount, RBitCount, GBitCount, BBitCount: Byte): TPixelFormatInfo;
-begin
-  Result.ABitMask := ((1 shl ABitCount) - 1) shl (RBitCount + GBitCount +
-    BBitCount);
-  Result.RBitMask := ((1 shl RBitCount) - 1) shl (GBitCount + BBitCount);
-  Result.GBitMask := ((1 shl GBitCount) - 1) shl (BBitCount);
-  Result.BBitMask := (1 shl BBitCount) - 1;
-  Result.ABitCount := ABitCount;
-  Result.RBitCount := RBitCount;
-  Result.GBitCount := GBitCount;
-  Result.BBitCount := BBitCount;
-  Result.AShift := RBitCount + GBitCount + BBitCount;
-  Result.RShift := GBitCount + BBitCount;
-  Result.GShift := BBitCount;
-  Result.BShift := 0;
-  Result.ARecDiv := Max(1, Pow2Int(Result.ABitCount) - 1);
-  Result.RRecDiv := Max(1, Pow2Int(Result.RBitCount) - 1);
-  Result.GRecDiv := Max(1, Pow2Int(Result.GBitCount) - 1);
-  Result.BRecDiv := Max(1, Pow2Int(Result.BBitCount) - 1);
-end;
+var
+  Valid: Boolean;
 
-function PixelFormatMask(ABitMask, RBitMask, GBitMask, BBitMask: UInt32): TPixelFormatInfo;
-
-  function GetBitCount(B: UInt32): UInt32;
-  var
-    I: UInt32;
+  function Mask(Count, Shift: Integer): UInt32;
   begin
-    I := 0;
-    while (I < 31) and (((1 shl I) and B) = 0) do
-      Inc(I);
-    Result := 0;
-    while ((1 shl I) and B) <> 0 do
-    begin
-      Inc(I);
-      Inc(Result);
-    end;
+    Result := ((UInt32(1) shl Count) - 1) shl Shift;
   end;
 
 begin
-  Result := PixelFormat(GetBitCount(ABitMask), GetBitCount(RBitMask),
-    GetBitCount(GBitMask), GetBitCount(BBitMask));
+  // Currently called with constants only (from InitImageFormats): channels of up to 8 bits in 32 bits
+  Assert((Max(Max(ABitCount, RBitCount), Max(GBitCount, BBitCount)) <= 8) and
+         (ABitCount + RBitCount + GBitCount + BBitCount <= 32), 'Invalid pixel format');
+  Valid := PixelFormatFromMasks(Mask(ABitCount, RBitCount + GBitCount + BBitCount),
+                                Mask(RBitCount, GBitCount + BBitCount),
+                                Mask(GBitCount, BBitCount),
+                                Mask(BBitCount, 0), Result);
+  Assert(Valid, 'Invalid pixel format');
+end;
+
+function PixelFormatFromMasks(ABitMask, RBitMask, GBitMask, BBitMask: UInt32;
+                              out PF: TPixelFormatInfo): Boolean;
+type
+  TChannel = record
+    Shift, Count, RecDiv: Byte;
+  end;
+var
+  Masks: array[0..3] of UInt32;
+  Channels: array[0..3] of TChannel;
+  I: Integer;
+
+  function GetChannel(Mask: UInt32; out Channel: TChannel): Boolean;
+  begin
+    Channel.Shift := 0;
+    Channel.Count := 0;
+    Channel.RecDiv := 1;
+    Result := True;
+    if Mask = 0 then
+      Exit;
+
+    while (Mask and 1) = 0 do
+    begin
+      Mask := Mask shr 1;
+      Inc(Channel.Shift);
+    end;
+    while (Mask and 1) = 1 do
+    begin
+      Mask := Mask shr 1;
+      Inc(Channel.Count);
+    end;
+
+    // No bits left above the run of set bits, divisor must fit a byte
+    Result := (Mask = 0) and (Channel.Count <= 8);
+    if Result then
+      Channel.RecDiv := (1 shl Channel.Count) - 1;
+  end;
+
+begin
+  FillChar(PF, SizeOf(PF), 0);
+  // Masks overlap when their sum is not their union
+  Result := Int64(ABitMask) + RBitMask + GBitMask + BBitMask =
+            ABitMask or RBitMask or GBitMask or BBitMask;
+  if not Result then
+    Exit;
+
+  Masks[0] := ABitMask;
+  Masks[1] := RBitMask;
+  Masks[2] := GBitMask;
+  Masks[3] := BBitMask;
+
+  for I := 0 to High(Masks) do
+  begin
+    Result := GetChannel(Masks[I], Channels[I]);
+    if not Result then
+      Exit;
+  end;
+
+  PF.ABitMask := ABitMask;
+  PF.RBitMask := RBitMask;
+  PF.GBitMask := GBitMask;
+  PF.BBitMask := BBitMask;
+  PF.AShift := Channels[0].Shift;
+  PF.RShift := Channels[1].Shift;
+  PF.GShift := Channels[2].Shift;
+  PF.BShift := Channels[3].Shift;
+  PF.ABitCount := Channels[0].Count;
+  PF.RBitCount := Channels[1].Count;
+  PF.GBitCount := Channels[2].Count;
+  PF.BBitCount := Channels[3].Count;
+  PF.ARecDiv := Channels[0].RecDiv;
+  PF.RRecDiv := Channels[1].RecDiv;
+  PF.GRecDiv := Channels[2].RecDiv;
+  PF.BRecDiv := Channels[3].RecDiv;
 end;
 
 function PFSetARGB(const PF: TPixelFormatInfo; A, R, G, B: Byte): TColor32;
@@ -1074,7 +1137,7 @@ begin
       (B shl BBitCount shr 8 shl BShift);
 end;
 
-procedure PFGetARGB(const PF: TPixelFormatInfo; Color: UInt32;
+procedure PFGetARGB(const PF: TPixelFormatInfo; Color: TColor32;
   var A, R, G, B: Byte); {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
   with PF do
@@ -1082,31 +1145,17 @@ begin
     A := (Color and ABitMask shr AShift) * 255 div ARecDiv;
     R := (Color and RBitMask shr RShift) * 255 div RRecDiv;
     G := (Color and GBitMask shr GShift) * 255 div GRecDiv;
-    B := (Color and BBitMask shl BShift) * 255 div BRecDiv;
+    B := (Color and BBitMask shr BShift) * 255 div BRecDiv;
   end;
 end;
 
-function PFSetColor(const PF: TPixelFormatInfo; ARGB: TColor32): UInt32;
+function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32;
 {$IFDEF USE_INLINE}inline;{$ENDIF}
+var
+  Rec: TColor32Rec;
 begin
-  with PF do
-    Result :=
-      (Byte(ARGB shr 24) shl ABitCount shr 8 shl AShift) or
-      (Byte(ARGB shr 16) shl RBitCount shr 8 shl RShift) or
-      (Byte(ARGB shr 8) shl GBitCount shr 8 shl GShift) or
-      (Byte(ARGB) shl BBitCount shr 8 shl BShift);
-end;
-
-function PFGetColor(const PF: TPixelFormatInfo; Color: UInt32): TColor32;
-{$IFDEF USE_INLINE}inline;{$ENDIF}
-begin
-  with PF, TColor32Rec(Result) do
-  begin
-    A := (Color and ABitMask shr AShift) * 255 div ARecDiv;
-    R := (Color and RBitMask shr RShift) * 255 div RRecDiv;
-    G := (Color and GBitMask shr GShift) * 255 div GRecDiv;
-    B := (Color and BBitMask shl BShift) * 255 div BRecDiv;
-  end;
+  PFGetARGB(PF, Color, Rec.A, Rec.R, Rec.G, Rec.B);
+  Result := Rec.Color;
 end;
 
 { Additional image manipulation functions (usually used internally by Imaging unit) }

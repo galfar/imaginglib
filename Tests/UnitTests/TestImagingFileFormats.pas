@@ -120,6 +120,7 @@ type
     procedure TestColorsUsedOverPaletteSize;
     procedure TestResolution;
     procedure TestBinary;
+    procedure TestBitFields;
   end;
 
   { PNG: data formats, filters, interlacing, image data in more chunks,
@@ -1695,6 +1696,156 @@ begin
   finally
     Stream.Free;
     FreeImage(Image);
+  end;
+end;
+
+procedure TTestBitmap.TestBitFields;
+const
+  Width = 3;
+  Height = 2;
+var
+  Stream: TMemoryStream;
+
+  { Value of channel I of a pixel, within the mask.}
+  function ChannelValue(X, Y, I: Integer; Mask: UInt32; out Shift: Integer): UInt32;
+  begin
+    Shift := 0;
+    Result := 0;
+    if Mask = 0 then
+      Exit;
+    while (Mask shr Shift) and 1 = 0 do
+      Inc(Shift);
+    Result := UInt32(X * 37 + Y * 91 + I * 53 + 11) mod ((Mask shr Shift) + 1);
+  end;
+
+  function PixelValue(X, Y: Integer; const Masks: array of UInt32): UInt32;
+  var
+    I, Shift: Integer;
+    V: UInt32;
+  begin
+    Result := 0;
+    for I := 0 to High(Masks) do
+    begin
+      V := ChannelValue(X, Y, I, Masks[I], Shift);
+      Result := Result or (V shl Shift);
+    end;
+  end;
+
+  { Writes BI_BITFIELDS bitmap. Header of 40 bytes is followed by RGB
+    masks, header of 56 bytes has all 4 masks inside.}
+  procedure MakeBitmap(BitCount: Word; HeaderSize: UInt32; const Masks: array of UInt32);
+  var
+    X, Y, I, RowBytes: Integer;
+    Value: UInt32;
+
+    procedure W32(V: UInt32);
+    begin
+      Stream.WriteBuffer(V, 4);
+    end;
+
+    procedure W16(V: Word);
+    begin
+      Stream.WriteBuffer(V, 2);
+    end;
+
+  begin
+    Stream.Clear;
+    RowBytes := ((Width * BitCount + 31) div 32) * 4;
+    W16($4D42);
+    W32(14 + HeaderSize + 12 * Ord(HeaderSize = 40) + UInt32(RowBytes * Height));
+    W32(0);
+    W32(14 + HeaderSize + 12 * Ord(HeaderSize = 40));
+    W32(HeaderSize);
+    W32(Width);
+    W32(Height);
+    W16(1);
+    W16(BitCount);
+    W32(3); // BI_BITFIELDS
+    W32(RowBytes * Height);
+    for I := 1 to 4 do
+      W32(0);
+    for I := 0 to High(Masks) do
+      W32(Masks[I]);
+
+    // Bottom-up rows
+    for Y := Height - 1 downto 0 do
+    begin
+      for X := 0 to Width - 1 do
+      begin
+        Value := PixelValue(X, Y, Masks);
+        Stream.WriteBuffer(Value, BitCount div 8);
+      end;
+      Value := 0;
+      Stream.WriteBuffer(Value, RowBytes - Width * BitCount div 8);
+    end;
+    Stream.Position := 0;
+    FreeImage(FImage);
+  end;
+
+  procedure CheckDecoded(BitCount: Word; HeaderSize: UInt32; const Masks: array of UInt32;
+                         ExpectedFormat: TImageFormat; const Msg: string);
+  var
+    X, Y, I, Shift: Integer;
+    Expected: array[0..3] of Integer;
+    Pixel: TColor32Rec;
+  begin
+    MakeBitmap(BitCount, HeaderSize, Masks);
+    CheckTrue(LoadImageFromStream(Stream, FImage), Msg + ': loaded');
+    CheckTrue(FImage.Format = ExpectedFormat, Msg + ': format ' + GetFormatName(FImage.Format));
+
+    for Y := 0 to Height - 1 do
+      for X := 0 to Width - 1 do
+      begin
+        // Channels scaled to 8 bits, alpha opaque without its mask
+        Expected[3] := 255;
+        for I := 0 to High(Masks) do
+          if Masks[I] <> 0 then
+            Expected[I] := Integer(ChannelValue(X, Y, I, Masks[I], Shift) * 255 div (Masks[I] shr Shift));
+        Pixel := PColor32RecBuffer(FImage.Bits)[Y * Width + X];
+        CheckEquals(Expected[0], Pixel.R, Format('%s: red of pixel [%d, %d]', [Msg, X, Y]));
+        CheckEquals(Expected[1], Pixel.G, Format('%s: green of pixel [%d, %d]', [Msg, X, Y]));
+        CheckEquals(Expected[2], Pixel.B, Format('%s: blue of pixel [%d, %d]', [Msg, X, Y]));
+        CheckEquals(Expected[3], Pixel.A, Format('%s: alpha of pixel [%d, %d]', [Msg, X, Y]));
+      end;
+  end;
+
+  procedure CheckFormat(BitCount: Word; HeaderSize: UInt32; const Masks: array of UInt32;
+                        ExpectedFormat: TImageFormat; const Msg: string);
+  begin
+    MakeBitmap(BitCount, HeaderSize, Masks);
+    CheckTrue(LoadImageFromStream(Stream, FImage), Msg + ': loaded');
+    CheckTrue(FImage.Format = ExpectedFormat, Msg + ': format ' + GetFormatName(FImage.Format));
+  end;
+
+  procedure CheckRefused(BitCount: Word; const Masks: array of UInt32; const Msg: string);
+  begin
+    MakeBitmap(BitCount, 40, Masks);
+    CheckFalse(LoadImageFromStream(Stream, FImage), Msg + ' is refused');
+  end;
+
+begin
+  Stream := TMemoryStream.Create;
+  try
+    // Standard layouts are loaded directly (555 without alpha values as X1R5G5B5)
+    CheckFormat(16, 40, [$F800, $07E0, $001F], ifR5G6B5, 'RGB 565');
+    CheckFormat(16, 56, [$7C00, $03E0, $001F, $0000], ifX1R5G5B5, 'RGB 555');
+    CheckFormat(16, 56, [$0F00, $00F0, $000F, $F000], ifA4R4G4B4, 'ARGB 4444');
+    CheckFormat(32, 56, [$00FF0000, $0000FF00, $000000FF, $FF000000], ifA8R8G8B8, 'ARGB 8888');
+
+    // Other layouts are decoded by the masks
+    CheckDecoded(32, 40, [$000000FF, $0000FF00, $00FF0000], ifX8R8G8B8, 'BGR 888');
+    CheckDecoded(32, 56, [$0000FF00, $00FF0000, $FF000000, $000000FF], ifA8R8G8B8, 'BGRA 8888');
+    CheckDecoded(16, 40, [$001F, $03E0, $7C00], ifX8R8G8B8, 'BGR 555');
+    CheckDecoded(16, 40, [$E000, $1F80, $007F], ifX8R8G8B8, 'RGB 367');
+
+    // Masks that cannot be decoded
+    CheckRefused(32, [$3FF00000, $000FFC00, $000003FF], 'Channels over 8 bits');
+    CheckRefused(32, [$00FF00FF, $0000FF00, $FF000000], 'Not contiguous mask');
+    CheckRefused(32, [$00FFFF00, $0000FF00, $000000FF], 'Overlapping masks');
+    CheckRefused(16, [$000F0000, $03E0, $001F], 'Mask over 16 bits');
+    CheckRefused(32, [0, 0, 0], 'No color masks');
+  finally
+    Stream.Free;
   end;
 end;
 

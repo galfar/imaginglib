@@ -52,7 +52,7 @@ const
   SBitmapMasks =      '*.bmp,*.dib';
   BitmapSupportedFormats: TImageFormats = [ifBinary, ifIndex8, ifA1R5G5B5, ifA4R4G4B4,
     ifR5G6B5, ifR8G8B8, ifA8R8G8B8, ifX1R5G5B5, ifX4R4G4B4, ifX8R8G8B8];
-  BitmapDefaultRLE = True;  
+  BitmapDefaultRle = True;
 
 const
   { Bitmap file identifier 'BM'.}
@@ -111,11 +111,11 @@ type
   end;
 
   { Used in RLE encoding and decoding.} 
-  TRLEOpcode = packed record
+  TRleOpcode = packed record
     Count: Byte;
     Command: Byte;
   end;
-  PRLEOpcode = ^TRLEOpcode;
+  PRleOpcode = ^TRleOpcode;
 
 { TBitmapFileFormat class implementation }
 
@@ -126,7 +126,7 @@ begin
   FFeatures := [ffLoad, ffSave, ffHugeImages];
   FSupportedFormats := BitmapSupportedFormats;
 
-  FUseRLE := BitmapDefaultRLE;
+  FUseRLE := BitmapDefaultRle;
 
   AddMasks(SBitmapMasks);
   RegisterOption(ImagingBitmapRLE, @FUseRLE);
@@ -138,7 +138,8 @@ var
   BF: TBitmapFileHeader;
   BI: TBitmapInfoHeader;
   BC: TBitmapCoreHeader;
-  IsOS2, IsBinary, IsInverted: Boolean;
+  IsOS2, IsBinary, IsInverted, IsBitFields: Boolean;
+  BitFields: TPixelFormatInfo;
   Pal: array[0..255] of TColor32Rec;
   PalRGB: array[0..255] of TColor24Rec;
   I, FPalSize, HeaderSize, AlignedWidthBytes, WidthBytes: LongInt;
@@ -223,6 +224,115 @@ var
     end;
   end;
 
+  { Chooses data format for 16 and 32 bit images by their masks. Standard
+    layouts are loaded directly, other ones with channels of up to 8 bits
+    are decoded by the masks (IsBitFields). False for masks that cannot be
+    decoded.}
+  function SelectRGBFormat: Boolean;
+  const
+    MaskFormats: array[0..4] of TImageFormat = (ifA1R5G5B5, ifX1R5G5B5,
+      ifR5G6B5, ifA4R4G4B4, ifX4R4G4B4);
+  var
+    I: Integer;
+  begin
+    Result := True;
+    IsBitFields := False;
+
+    if BI.Compression = BI_RGB then
+    begin
+      // Masks in the header are not used by uncompressed images, only alpha
+      // of the standard layout is taken into account
+      if BI.BitCount = 16 then
+      begin
+        BI.RedMask := $7C00;
+        BI.GreenMask := $03E0;
+        BI.BlueMask := $001F;
+        if BI.AlphaMask <> $8000 then
+          BI.AlphaMask := 0;
+      end
+      else
+      begin
+        BI.RedMask := $00FF0000;
+        BI.GreenMask := $0000FF00;
+        BI.BlueMask := $000000FF;
+        if BI.AlphaMask <> $FF000000 then
+          BI.AlphaMask := 0;
+      end;
+    end;
+
+    if BI.BitCount = 16 then
+    begin
+      for I := Low(MaskFormats) to High(MaskFormats) do
+        with GetFormatInfo(MaskFormats[I]).PixelFormat^ do
+          if (BI.RedMask = RBitMask) and (BI.GreenMask = GBitMask) and
+             (BI.BlueMask = BBitMask) and (BI.AlphaMask = ABitMask) then
+          begin
+            // X1R5G5B5 is loaded as A1R5G5B5 too, the alpha check later
+            // changes it back when there are no alpha values
+            Images[0].Format := IffFormat(MaskFormats[I] = ifX1R5G5B5, ifA1R5G5B5, MaskFormats[I]);
+            Exit;
+          end;
+    end
+    else if (BI.RedMask = $00FF0000) and (BI.GreenMask = $0000FF00) and
+            (BI.BlueMask = $000000FF) and
+            ((BI.AlphaMask = 0) or (BI.AlphaMask = $FF000000)) then
+    begin
+      // As with A1R5G5B5 there is the alpha check later
+      Images[0].Format := ifA8R8G8B8;
+      Exit;
+    end;
+
+    // Other masks must be valid for pixel format info, fit the pixel size,
+    // and there must be some color
+    Result := PixelFormatFromMasks(BI.AlphaMask, BI.RedMask, BI.GreenMask, BI.BlueMask, BitFields) and
+              ((BI.BitCount = 32) or ((BI.AlphaMask or BI.RedMask or BI.GreenMask or BI.BlueMask) <= $FFFF)) and
+              (BI.RedMask or BI.GreenMask or BI.BlueMask <> 0);
+
+    Images[0].Format := IffFormat(BI.AlphaMask = 0, ifX8R8G8B8, ifA8R8G8B8);
+    IsBitFields := Result;
+  end;
+
+  { Pixels with masks that are not a standard layout are decoded to 32bit
+    ARGB by the masks.}
+  procedure LoadBitFields;
+  var
+    X, Y, Row: Integer;
+    Value, Opaque: UInt32;
+    LineBuffer: TDynByteArray;
+    Dest: PColor32RecBuffer;
+  begin
+    with Images[0], GetIO do
+    begin
+      SetLength(LineBuffer, AlignedWidthBytes);
+
+      if BI.AlphaMask = 0 then
+        Opaque := $FF000000
+      else
+        Opaque := 0;
+
+      for Y := 0 to Height - 1 do
+      begin
+        Read(Handle, Pointer(LineBuffer), AlignedWidthBytes);
+        if BI.Height < 0 then
+          Row := Y
+        else
+          Row := Height - 1 - Y;
+
+        Dest := @PColor32RecBuffer(Bits)[NativeInt(Row) * Width];
+
+        for X := 0 to Width - 1 do
+        begin
+          if BI.BitCount = 16 then
+            Value := PWordBuffer(LineBuffer)[X]
+          else
+            Value := PUInt32Buffer(LineBuffer)[X];
+
+          Dest[X].Color := PFGetColor32(BitFields, Value) or Opaque;
+        end;
+      end;
+    end;
+  end;
+
   function IsColor(const C: TColor32Rec; Value: Byte): Boolean;
   begin
     Result := (C.R = Value) and (C.G = Value) and (C.B = Value);
@@ -230,17 +340,17 @@ var
 
   procedure LoadRLE4;
   var
-    RLESrc: PByteArray;
+    RleSrc: PByteArray;
     Row, Col, I: Integer;
     WriteRow: NativeInt;
     SrcPos: UInt32;
     DeltaX, DeltaY, Low, High: Byte;
     Pixels: PBuffer;
-    OpCode: TRLEOpcode;
+    OpCode: TRleOpcode;
     NegHeightBitmap: Boolean;
   begin
-    GetMem(RLESrc, BI.SizeImage);
-    GetIO.Read(Handle, RLESrc, BI.SizeImage);
+    GetMem(RleSrc, BI.SizeImage);
+    GetIO.Read(Handle, RleSrc, BI.SizeImage);
     with Images[0] do
     try
       Low := 0;
@@ -254,7 +364,7 @@ var
       while (Row < Height) and (SrcPos < BI.SizeImage) do
       begin
         // Read RLE op-code
-        OpCode := PRLEOpcode(@RLESrc[SrcPos])^;
+        OpCode := PRleOpcode(@RleSrc[SrcPos])^;
         Inc(SrcPos, SizeOf(OpCode));
         if OpCode.Count = 0 then
         begin
@@ -272,8 +382,8 @@ var
             2:
               begin
                 // Move to a new relative position
-                DeltaX := RLESrc[SrcPos];
-                DeltaY := RLESrc[SrcPos + 1];
+                DeltaX := RleSrc[SrcPos];
+                DeltaY := RleSrc[SrcPos + 1];
                 Inc(SrcPos, 2);
                 Inc(Col, DeltaX);
                 Inc(Row, DeltaY);
@@ -291,8 +401,8 @@ var
             begin
               if (I and 1) = 0 then
               begin
-                High := RLESrc[SrcPos] shr 4;
-                Low := RLESrc[SrcPos] and $F;
+                High := RleSrc[SrcPos] shr 4;
+                Low := RleSrc[SrcPos] and $F;
                 Pixels[WriteRow * Width + Col] := High;
                 Inc(SrcPos);
               end
@@ -322,23 +432,23 @@ var
         end;
       end;
     finally
-      FreeMem(RLESrc);
+      FreeMem(RleSrc);
     end;
   end;
 
   procedure LoadRLE8;
   var
-    RLESrc: PByteArray;
+    RleSrc: PByteArray;
     SrcCount, Row, Col: Integer;
     WriteRow: NativeInt;
     SrcPos: UInt32;
     DeltaX, DeltaY: Byte;
     Pixels: PBuffer;
-    OpCode: TRLEOpcode;
+    OpCode: TRleOpcode;
     NegHeightBitmap: Boolean;
   begin
-    GetMem(RLESrc, BI.SizeImage);
-    GetIO.Read(Handle, RLESrc, BI.SizeImage);
+    GetMem(RleSrc, BI.SizeImage);
+    GetIO.Read(Handle, RleSrc, BI.SizeImage);
     with Images[0] do
     try
       Pixels := Bits;
@@ -352,7 +462,7 @@ var
       while (Row < Height) and (SrcPos < BI.SizeImage) do
       begin
         // Read RLE op-code
-        OpCode := PRLEOpcode(@RLESrc[SrcPos])^;
+        OpCode := PRleOpcode(@RleSrc[SrcPos])^;
         Inc(SrcPos, SizeOf(OpCode));
         if OpCode.Count = 0 then
         begin
@@ -370,8 +480,8 @@ var
             2:
               begin
                 // Move to a new relative position
-                DeltaX := RLESrc[SrcPos];
-                DeltaY := RLESrc[SrcPos + 1];
+                DeltaX := RleSrc[SrcPos];
+                DeltaY := RleSrc[SrcPos + 1];
                 Inc(SrcPos, 2);
                 Inc(Col, DeltaX);
                 Inc(Row, DeltaY);
@@ -386,7 +496,7 @@ var
               OpCode.Command := Width - Col;
             // Store absolute data. Command code is the
             // number of absolute bytes to store
-            Move(RLESrc[SrcPos], Pixels[WriteRow * Width + Col], OpCode.Command);
+            Move(RleSrc[SrcPos], Pixels[WriteRow * Width + Col], OpCode.Command);
             Inc(SrcPos, SrcCount);
             Inc(Col, OpCode.Command);
             // Odd number of bytes is followed by a pad byte
@@ -405,7 +515,7 @@ var
         end;
       end;
     finally
-      FreeMem(RLESrc);
+      FreeMem(RleSrc);
     end;
   end;
 
@@ -473,6 +583,7 @@ begin
     // and white palette are loaded as ifBinary
     FillChar(Pal, SizeOf(Pal), 0);
     FPalSize := 0;
+
     if BI.BitCount <= 8 then
     begin
       // Seek to the beginning of palette
@@ -504,6 +615,8 @@ begin
 
     IsBinary := False;
     IsInverted := False;
+    IsBitFields := False;
+
     if (BI.BitCount = 1) and (FPalSize = 2) then
     begin
       IsBinary := IsColor(Pal[0], 0) and IsColor(Pal[1], 255);
@@ -517,20 +630,13 @@ begin
           Format := ifBinary
         else
           Format := ifIndex8;
-      4, 8: Format := ifIndex8;
-      16:
-        if BI.RedMask = $0F00 then
-          // Set XRGB4 or ARGB4 according to value of alpha mask
-          Format := IffFormat(BI.AlphaMask = 0, ifX4R4G4B4, ifA4R4G4B4)
-        else if BI.RedMask = $F800 then
-          Format := ifR5G6B5
-        else
-          // R5G5B5 is default 16bit format (with Compression = BI_RGB or masks).
-          // We set it to A1.. and later there is a check if there are any alpha values
-          // and if not it is changed to X1R5G5B5
-          Format := ifA1R5G5B5;
-      24: Format := ifR8G8B8;
-      32: Format := ifA8R8G8B8; // As with R5G5B5 there is alpha check later 
+      4, 8:
+        Format := ifIndex8;
+      16, 32:
+        if not SelectRGBFormat then
+          Exit;
+      24:
+        Format := ifR8G8B8;
     end;
 
     // Physical pixel size, 0 means it is not specified (OS/2 1.x header has
@@ -550,10 +656,14 @@ begin
     Seek(Handle, StartPos + LongInt(BF.Offset), smFromBeginning);
 
     case BI.Compression of
-      BI_RGB: LoadRGB;
+      BI_RGB:  LoadRGB;
       BI_RLE4: LoadRLE4;
       BI_RLE8: LoadRLE8;
-      BI_BITFIELDS: LoadRGB;
+      BI_BITFIELDS:
+        if IsBitFields then
+          LoadBitFields
+        else
+          LoadRGB;
     end;
 
     if BI.AlphaMask = 0 then
@@ -736,15 +846,18 @@ begin
     // Other fields will be filled later - we don't know all values now
     BF.ID := BMMagic;
     Write(Handle, @BF, SizeOf(BF));
+
     if Info.HasAlphaChannel and (Info.BytesPerPixel = 2){V4 temp hack} then
       // Save images with alpha in V4 format
       BI.Size := V4InfoHeaderSize
     else
       // Save images without alpha in V3 format - for better compatibility
       BI.Size := V3InfoHeaderSize;
+
     BI.Width := Width;
     BI.Height := Height;
     BI.Planes := 1;
+
     if Format = ifBinary then
       BI.BitCount := 1
     else
@@ -823,6 +936,7 @@ begin
         WidthBytes := (Width + 7) div 8
       else
         WidthBytes := Width * Info.BytesPerPixel;
+
       PadSize := ((Width * BI.BitCount + 31) div 32) * 4 - WidthBytes;
 
       for I := Height - 1 downto 0 do

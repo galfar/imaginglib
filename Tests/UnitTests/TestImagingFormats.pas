@@ -26,6 +26,7 @@ type
   published
     procedure TestInvalidFormats;
     procedure TestInfoConsistency;
+    procedure TestPixelFormatFromMasks;
   end;
 
   TTestPixelsSize = class(TImagingTestCase)
@@ -138,6 +139,43 @@ begin
   end;
 
   CheckTrue(Count > 30, 'Most of the formats are valid');
+end;
+
+procedure TTestFormatInfos.TestPixelFormatFromMasks;
+var
+  Fmt: TImageFormat;
+  Info: TImageFormatInfo;
+  PF: TPixelFormatInfo;
+begin
+  // Masks of formats with pixel format give the same info as their bit counts
+  for Fmt := Low(TImageFormat) to High(TImageFormat) do
+  begin
+    if not IsImageFormatValid(Fmt) or (Fmt = ifDefault) then
+      Continue;
+    GetImageFormatInfo(Fmt, Info);
+    if not Info.UsePixelFormat then
+      Continue;
+
+    with Info.PixelFormat^ do
+      CheckTrue(PixelFormatFromMasks(ABitMask, RBitMask, GBitMask, BBitMask, PF),
+                'Masks of ' + GetFormatName(Fmt));
+    CheckTrue(CompareMem(@PF, Info.PixelFormat, SizeOf(PF)), 'Pixel format of ' + GetFormatName(Fmt));
+  end;
+
+  // Blue in the highest bits: R 31 of 31, G 32 of 63, B 10 of 31
+  CheckTrue(PixelFormatFromMasks(0, $001F, $07E0, $F800, PF), 'BGR 565');
+  CheckEquals(11, PF.BShift, 'Blue shift');
+  CheckEquals(5, PF.BBitCount, 'Blue bit count');
+  CheckEquals(0, PF.RShift, 'Red shift');
+  CheckEquals(Int64($00FF8152), Int64(PFGetColor32(PF, 31 or (32 shl 5) or (10 shl 11))), 'Decoded color');
+  // Other bits of the value do not leak into channels
+  CheckTrue(PixelFormatFromMasks($000000FF, $0000FF00, $00FF0000, $FF000000, PF), 'BGRA 8888');
+  CheckEquals(Int64($11443322), Int64(PFGetColor32(PF, $22334411)), 'Decoded BGRA color');
+
+  // Masks that cannot be described
+  CheckFalse(PixelFormatFromMasks(0, $3FF00000, $000FFC00, $000003FF, PF), 'Channels over 8 bits');
+  CheckFalse(PixelFormatFromMasks(0, $00FF00FF, $0000FF00, $FF000000, PF), 'Not contiguous mask');
+  CheckFalse(PixelFormatFromMasks($FF000000, $00FFFF00, $0000FF00, $000000FF, PF), 'Overlapping masks');
 end;
 
 { TTestPixelsSize }
