@@ -137,20 +137,38 @@ object MainForm: TMainForm
       Width = 812
       ClientWidth = 812
       ClientHeight = 637
-      object Image: TImage
-        Cursor = crHandPoint
+      object ScrollBox: TScrollBox
         Left = 4
         Height = 637
         Top = 0
         Width = 804
+        HorzScrollBar.Increment = 40
+        HorzScrollBar.Page = 1
+        HorzScrollBar.Tracking = True
+        VertScrollBar.Increment = 40
+        VertScrollBar.Page = 1
+        VertScrollBar.Tracking = True
         Align = alClient
-        AutoSize = True
         BorderSpacing.Left = 4
         BorderSpacing.Right = 4
-        Center = True
-        OnClick = ImageClick
-        Proportional = True
-        Stretch = True
+        BorderStyle = bsNone
+        ClientHeight = 637
+        ClientWidth = 804
+        TabOrder = 0
+        OnMouseWheel = ScrollBoxMouseWheel
+        OnResize = ScrollBoxResize
+        object Image: TImage
+          Cursor = crHandPoint
+          Left = 0
+          Height = 637
+          Top = 0
+          Width = 804
+          Align = alClient
+          Center = True
+          OnClick = ImageClick
+          Proportional = True
+          Stretch = True
+        end
       end
     end
   end
@@ -212,6 +230,12 @@ object MainForm: TMainForm
       object MenuItem17: TMenuItem
         Action = ActViewActualSize
         OnClick = ActViewActualSizeExecute
+      end
+      object MenuItemZoomIn: TMenuItem
+        Action = ActViewZoomIn
+      end
+      object MenuItemZoomOut: TMenuItem
+        Action = ActViewZoomOut
       end
       object MenuItem32: TMenuItem
         Caption = '-'
@@ -576,6 +600,18 @@ object MainForm: TMainForm
       Category = 'View'
       Caption = 'Image Info'
       OnExecute = ActViewInfoExecute
+    end
+    object ActViewZoomIn: TAction
+      Category = 'View'
+      Caption = 'Zoom In'
+      OnExecute = ActViewZoomInExecute
+      ShortCut = 16571
+    end
+    object ActViewZoomOut: TAction
+      Category = 'View'
+      Caption = 'Zoom Out'
+      OnExecute = ActViewZoomOutExecute
+      ShortCut = 16573
     end
   end
   object SaveDialog: TSavePictureDialog

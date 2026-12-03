@@ -32,7 +32,7 @@ interface
 uses
   Classes, SysUtils, LResources, Forms, Controls, Graphics, Dialogs, Variants,
   Menus, ExtCtrls, ExtDlgs, DemoUtils, AboutUnit, ActnList, StdCtrls, ComCtrls,
-  PairSplitter, FileUtil,
+  PairSplitter, FileUtil, LCLType,
 
   ImagingTypes,
   Imaging,
@@ -61,6 +61,8 @@ type
     ActViewInfo: TAction;
     ActViewFitToWindow: TAction;
     ActViewActualSize: TAction;
+    ActViewZoomIn: TAction;
+    ActViewZoomOut: TAction;
     ActionList: TActionList;
     Image: TImage;
     MainMenu: TMainMenu;
@@ -152,11 +154,14 @@ type
     MenuItem89: TMenuItem;
     MenuItem90: TMenuItem;
     MenuItemConvertAll: TMenuItem;
+    MenuItemZoomIn: TMenuItem;
+    MenuItemZoomOut: TMenuItem;
     MIAdditional: TMenuItem;
     PairSplitter: TPairSplitter;
     PairSplitterSideLeft: TPairSplitterSide;
     PairSplitterSideRight: TPairSplitterSide;
     RedItem: TMenuItem;
+    ScrollBox: TScrollBox;
     GreenItem: TMenuItem;
     BlueItem: TMenuItem;
     MenuItem82: TMenuItem;
@@ -176,6 +181,8 @@ type
     procedure ActViewFitToWindowExecute(Sender: TObject);
     procedure ActViewInfoExecute(Sender: TObject);
     procedure ActViewActualSizeExecute(Sender: TObject);
+    procedure ActViewZoomInExecute(Sender: TObject);
+    procedure ActViewZoomOutExecute(Sender: TObject);
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure FormDropFiles(Sender: TObject; const FileNames: array of String);
@@ -257,6 +264,9 @@ type
     procedure MenuItem91Click(Sender: TObject);
     procedure MenuItem92Click(Sender: TObject);
     procedure TreeImageSelectionChanged(Sender: TObject);
+    procedure ScrollBoxMouseWheel(Sender: TObject; Shift: TShiftState;
+      WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+    procedure ScrollBoxResize(Sender: TObject);
   private
     FBitmap: TImagingBitmap;
     FImage: TMultiImage;
@@ -264,6 +274,8 @@ type
     FFileName: string;
     FFileSize: Int64;
     FParam1, FParam2, FParam3: Integer;
+    FFitToWindow: Boolean;
+    FZoom: Double;
     procedure OpenFile(const FileName: string);
     procedure SaveFile(const FileName: string);
     procedure SelectSubImage(Index: LongInt);
@@ -279,12 +291,29 @@ type
     procedure FreeResizeInput;
     function InputInteger(const ACaption, APrompt: string; var Value: Integer): Boolean;
     procedure BuildImageTree;
+    function GetDisplayScale: Double;
+    procedure GetViewAnchor(out AnchorX, AnchorY: Double; out ViewX, ViewY: Integer);
+    procedure LayoutImage(AnchorX, AnchorY: Double; ViewX, ViewY: Integer);
+    procedure RelayoutImage;
+    procedure SetViewMode(FitToWindow: Boolean; Zoom: Double);
+    procedure ZoomStep(ZoomIn, AtMouse: Boolean);
+    function ClampZoom(Zoom: Double): Double;
+    procedure UpdateZoomStatus;
   public
 
   end; 
 
 const
   SWindowTitle = 'LCL Imager - Vampyre Imaging Library %s Demo';
+  { Zoom levels offered by Zoom In/Out actions.}
+  ZoomLevels: array[0..16] of Double = (0.0625, 0.125, 0.25, 0.3333, 0.5,
+    0.6667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0);
+  { Zoom In stops before the zoomed image gets larger than this, drawing of
+    larger controls is unreliable on some widget sets.}
+  MaxZoomedSize = 32767;
+  { Zoom Out stops before the larger side of the zoomed image gets smaller
+    than this. Images smaller than this can still be shown at 100%.}
+  MinZoomedSize = 32;
   
 var
   MainForm: TMainForm;
@@ -368,6 +397,11 @@ begin
   AddSetChannelItem('Set to 5%', 12);
   AddSetChannelItem('Set to 50%', 128);
   AddSetChannelItem('Set to 100%', 255);
+
+  // Zoom also with numeric keypad + and -
+  ActViewZoomIn.SecondaryShortCuts.AddObject('Ctrl+Num +', TObject(PtrUInt(ShortCut(VK_ADD, [ssCtrl]))));
+  ActViewZoomOut.SecondaryShortCuts.AddObject('Ctrl+Num -', TObject(PtrUInt(ShortCut(VK_SUBTRACT, [ssCtrl]))));
+  FZoom := 1.0;
 
   // Set 'Fit to window' mode
   ActViewFitToWindowExecute(Self);
@@ -996,18 +1030,227 @@ end;
 
 procedure TMainForm.ActViewActualSizeExecute(Sender: TObject);
 begin
-  ActViewActualSize.Checked := True;
-  ActViewFitToWindow.Checked := False;
-  Image.Proportional := False;
-  Image.Stretch := False;
+  SetViewMode(False, 1.0);
 end;
 
 procedure TMainForm.ActViewFitToWindowExecute(Sender: TObject);
 begin
-  ActViewFitToWindow.Checked := True;
-  ActViewActualSize.Checked := False;
-  Image.Proportional := True;
+  SetViewMode(True, FZoom);
+end;
+
+procedure TMainForm.ActViewZoomInExecute(Sender: TObject);
+begin
+  ZoomStep(True, False);
+end;
+
+procedure TMainForm.ActViewZoomOutExecute(Sender: TObject);
+begin
+  ZoomStep(False, False);
+end;
+
+procedure TMainForm.ScrollBoxMouseWheel(Sender: TObject; Shift: TShiftState;
+  WheelDelta: Integer; MousePos: TPoint; var Handled: Boolean);
+begin
+  // Ctrl + wheel zooms keeping the point under the mouse cursor in place
+  if ssCtrl in Shift then
+  begin
+    ZoomStep(WheelDelta > 0, True);
+    Handled := True;
+  end;
+end;
+
+procedure TMainForm.ScrollBoxResize(Sender: TObject);
+begin
+  RelayoutImage;
+end;
+
+function TMainForm.GetDisplayScale: Double;
+var
+  R: TRect;
+begin
+  Result := FZoom;
+  if FFitToWindow and (Image.Picture.Width > 0) then
+  begin
+    R := Image.DestRect;
+    Result := (R.Right - R.Left) / Image.Picture.Width;
+  end;
+end;
+
+procedure TMainForm.GetViewAnchor(out AnchorX, AnchorY: Double; out ViewX, ViewY: Integer);
+begin
+  // Anchor is the point of the image (as a fraction of its size) which is
+  // shown at ViewX, ViewY of the scroll box client area (center of the view).
+  ViewX := ScrollBox.ClientWidth div 2;
+  ViewY := ScrollBox.ClientHeight div 2;
+  AnchorX := 0.5;
+  AnchorY := 0.5;
+
+  if not FFitToWindow and (Image.Width > 0) and (Image.Height > 0) then
+  begin
+    AnchorX := (ScrollBox.HorzScrollBar.Position + ViewX - Image.Left) / Image.Width;
+    AnchorY := (ScrollBox.VertScrollBar.Position + ViewY - Image.Top) / Image.Height;
+    AnchorX := ClampFloat(AnchorX, 0, 1);
+    AnchorY := ClampFloat(AnchorY, 0, 1);
+  end;
+end;
+
+procedure TMainForm.LayoutImage(AnchorX, AnchorY: Double; ViewX, ViewY: Integer);
+var
+  W, H, L, T: Integer;
+begin
+  if FFitToWindow then
+  begin
+    // Scroll box aligns alClient controls to its scroll range, the range left
+    //  from zoom mode would keep the image large. No scrolling in this mode.
+    Image.Align := alNone;
+    Image.SetBounds(0, 0, 1, 1);
+    ScrollBox.AutoScroll := False;
+    ScrollBox.HorzScrollBar.Range := 0;
+    ScrollBox.VertScrollBar.Range := 0;
+    ScrollBox.HorzScrollBar.Position := 0;
+    ScrollBox.VertScrollBar.Position := 0;
+    Image.Align := alClient;
+    Exit;
+  end;
+
+  // Picture might have changed since the zoom was set
+  FZoom := ClampZoom(FZoom);
+  W := Round(Image.Picture.Width * FZoom);
+  H := Round(Image.Picture.Height * FZoom);
+  if W < 1 then
+    W := 1;
+  if H < 1 then
+    H := 1;
+
+  // Image smaller than the view is centered in it
+  L := (ScrollBox.ClientWidth - W) div 2;
+  T := (ScrollBox.ClientHeight - H) div 2;
+  if L < 0 then
+    L := 0;
+  if T < 0 then
+    T := 0;
+
+  Image.Align := alNone;
+  ScrollBox.AutoScroll := True;
+  Image.SetBounds(L, T, W, H);
+  ScrollBox.HorzScrollBar.Position := Round(L + AnchorX * W) - ViewX;
+  ScrollBox.VertScrollBar.Position := Round(T + AnchorY * H) - ViewY;
+end;
+
+procedure TMainForm.RelayoutImage;
+var
+  AnchorX, AnchorY, OldZoom: Double;
+  ViewX, ViewY: Integer;
+begin
+  OldZoom := FZoom;
+  GetViewAnchor(AnchorX, AnchorY, ViewX, ViewY);
+  LayoutImage(AnchorX, AnchorY, ViewX, ViewY);
+  if FZoom <> OldZoom then
+    UpdateZoomStatus;
+end;
+
+procedure TMainForm.SetViewMode(FitToWindow: Boolean; Zoom: Double);
+var
+  AnchorX, AnchorY: Double;
+  ViewX, ViewY: Integer;
+begin
+  GetViewAnchor(AnchorX, AnchorY, ViewX, ViewY);
+  FFitToWindow := FitToWindow;
+  FZoom := Zoom;
+
+  ActViewFitToWindow.Checked := FFitToWindow;
+  // TImage scales the picture to its own size, in zoom mode the size
+  //  of the control is set to the zoomed size of the picture.
+  Image.Proportional := FFitToWindow;
+  Image.Center := FFitToWindow;
   Image.Stretch := True;
+
+  LayoutImage(AnchorX, AnchorY, ViewX, ViewY);
+  UpdateZoomStatus;
+end;
+
+procedure TMainForm.ZoomStep(ZoomIn, AtMouse: Boolean);
+var
+  Scale, NewZoom: Double;
+  I: Integer;
+  P: TPoint;
+  AnchorX, AnchorY: Double;
+  ViewX, ViewY: Integer;
+begin
+  Scale := GetDisplayScale;
+  NewZoom := Scale;
+
+  if ZoomIn then
+  begin
+    for I := Low(ZoomLevels) to High(ZoomLevels) do
+      if ZoomLevels[I] > Scale * 1.001 then
+      begin
+        NewZoom := ZoomLevels[I];
+        Break;
+      end;
+  end
+  else
+  begin
+    for I := High(ZoomLevels) downto Low(ZoomLevels) do
+      if ZoomLevels[I] < Scale * 0.999 then
+      begin
+        NewZoom := ZoomLevels[I];
+        Break;
+      end;
+  end;
+
+  // No step when the zoomed image would get too large or too small
+  if (NewZoom = Scale) or (ClampZoom(NewZoom) <> NewZoom) then
+    Exit;
+
+  if AtMouse and not FFitToWindow and (Image.Width > 0) and (Image.Height > 0) then
+  begin
+    // Keep the image point under mouse cursor where it is
+    P := Image.ScreenToClient(Mouse.CursorPos);
+    AnchorX := ClampFloat(P.X / Image.Width, 0, 1);
+    AnchorY := ClampFloat(P.Y / Image.Height, 0, 1);
+    ViewX := Image.Left + Round(AnchorX * Image.Width) - ScrollBox.HorzScrollBar.Position;
+    ViewY := Image.Top + Round(AnchorY * Image.Height) - ScrollBox.VertScrollBar.Position;
+    FZoom := NewZoom;
+    LayoutImage(AnchorX, AnchorY, ViewX, ViewY);
+    UpdateZoomStatus;
+  end
+  else
+    SetViewMode(False, NewZoom);
+end;
+
+function TMainForm.ClampZoom(Zoom: Double): Double;
+var
+  Side: Integer;
+begin
+  // Zoom keeps the larger side of the zoomed image between MinZoomedSize
+  //  and MaxZoomedSize, 100% is always allowed.
+  Result := Zoom;
+  Side := Image.Picture.Width;
+  if Image.Picture.Height > Side then
+    Side := Image.Picture.Height;
+  if Side <= 0 then
+    Exit;
+
+  if (Result > 1.0) and (Side * Result > MaxZoomedSize) then
+  begin
+    Result := MaxZoomedSize / Side;
+    if Result < 1.0 then
+      Result := 1.0;
+  end
+  else if (Result < 1.0) and (Side * Result < MinZoomedSize) then
+  begin
+    Result := MinZoomedSize / Side;
+    if Result > 1.0 then
+      Result := 1.0;
+  end;
+end;
+
+procedure TMainForm.UpdateZoomStatus;
+begin
+  ActViewActualSize.Checked := not FFitToWindow and (FZoom = 1.0);
+  if not FFitToWindow then
+    StatusBar.SimpleText := Format('  Zoom: %.0f%%', [FZoom * 100]);
 end;
 
 procedure TMainForm.ActViewInfoExecute(Sender: TObject);
@@ -1165,6 +1408,10 @@ procedure TMainForm.OpenFile(const FileName: string);
 var
   T: Int64;
 begin
+  // Another file is shown fitted to the window, reloaded one keeps the view
+  if FileName <> FFileName then
+    SetViewMode(True, FZoom);
+
   FFileName := FileName;
   try
     T := GetTimeMicroseconds;
@@ -1231,6 +1478,8 @@ begin
     Image.Picture.Graphic.Clear;
     raise;
   end;
+  // Picture size might have changed
+  RelayoutImage;
   if RebuildTree then
     BuildImageTree;
 end;
