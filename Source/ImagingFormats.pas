@@ -178,7 +178,7 @@ function IsImageFormatValid(Format: TImageFormat): Boolean;
 function PixelFormatFromMasks(ABitMask, RBitMask, GBitMask, BBitMask: UInt32;
                               out PF: TPixelFormatInfo): Boolean;
 { Decodes pixel in given pixel format to 32bit ARGB color.}
-function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32; {$IFDEF USE_INLINE}inline;{$ENDIF}
+function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32;
 
 { Converts 16bit half floating point value to 32bit Single.}
 function HalfToFloat(Half: THalfFloat): Single;
@@ -390,6 +390,9 @@ procedure SetPixel32Channel8Bit(Bits: Pointer; Info: PImageFormatInfo; Palette: 
 function GetPixelFPChannel8Bit(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32): TColorFPRec; forward;
 procedure SetPixelFPChannel8Bit(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32; const Color: TColorFPRec); forward;
 
+function GetPixel32Packed(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32): TColor32Rec; forward;
+procedure SetPixel32Packed(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32; const Color: TColor32Rec); forward;
+
 function GetPixelFPFloat32(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32): TColorFPRec; forward;
 procedure SetPixelFPFloat32(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32; const Color: TColorFPRec); forward;
 
@@ -514,9 +517,9 @@ var
     PixelFormat: @PFX5R1G1B1;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   R3G3B2Info: TImageFormatInfo = (
@@ -528,9 +531,9 @@ var
     PixelFormat: @PFR3G3B2;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   R5G6B5Info: TImageFormatInfo = (
@@ -542,9 +545,9 @@ var
     PixelFormat: @PFR5G6B5;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   A1R5G5B5Info: TImageFormatInfo = (
@@ -557,9 +560,9 @@ var
     PixelFormat: @PFA1R5G5B5;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   A4R4G4B4Info: TImageFormatInfo = (
@@ -572,9 +575,9 @@ var
     PixelFormat: @PFA4R4G4B4;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   X1R5G5B5Info: TImageFormatInfo = (
@@ -586,9 +589,9 @@ var
     PixelFormat: @PFX1R5G5B5;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   X4R4G4B4Info: TImageFormatInfo = (
@@ -600,9 +603,9 @@ var
     PixelFormat: @PFX4R4G4B4;
     GetPixelsSize: GetStdPixelsSize;
     CheckDimensions: CheckStdDimensions;
-    GetPixel32: GetPixel32Generic;
+    GetPixel32: GetPixel32Packed;
     GetPixelFP: GetPixelFPGeneric;
-    SetPixel32: SetPixel32Generic;
+    SetPixel32: SetPixel32Packed;
     SetPixelFP: SetPixelFPGeneric);
 
   R8G8B8Info: TImageFormatInfo = (
@@ -1055,7 +1058,7 @@ function PixelFormatFromMasks(ABitMask, RBitMask, GBitMask, BBitMask: UInt32;
                               out PF: TPixelFormatInfo): Boolean;
 type
   TChannel = record
-    Shift, Count, RecDiv: Byte;
+    Shift, Count: Byte;
   end;
 var
   Masks: array[0..3] of UInt32;
@@ -1066,7 +1069,6 @@ var
   begin
     Channel.Shift := 0;
     Channel.Count := 0;
-    Channel.RecDiv := 1;
     Result := True;
     if Mask = 0 then
       Exit;
@@ -1082,10 +1084,9 @@ var
       Inc(Channel.Count);
     end;
 
-    // No bits left above the run of set bits, divisor must fit a byte
+    // No bits left above the run of set bits, at most 8 bits (channels are
+    // converted by tables with 8-bit index)
     Result := (Mask = 0) and (Channel.Count <= 8);
-    if Result then
-      Channel.RecDiv := (1 shl Channel.Count) - 1;
   end;
 
 begin
@@ -1120,54 +1121,77 @@ begin
   PF.RBitCount := Channels[1].Count;
   PF.GBitCount := Channels[2].Count;
   PF.BBitCount := Channels[3].Count;
-  PF.ARecDiv := Channels[0].RecDiv;
-  PF.RRecDiv := Channels[1].RecDiv;
-  PF.GRecDiv := Channels[2].RecDiv;
-  PF.BRecDiv := Channels[3].RecDiv;
 end;
 
-{ Returns X / 255 rounded to the nearest integer, the same as (X + 127) div 255
-  for X up to 65535, without a division.}
-function RoundDiv255(X: UInt32): UInt32; {$IFDEF USE_INLINE}inline;{$ENDIF}
+var
+  { Lookup tables to avoid costly calculations per pixel when converting PF formats.
+
+    Channels of pixel formats (at most 8 bits) indexed by their bit count:
+    value of channel -> nearest 8-bit value, and 8-bit value -> nearest value
+    of channel. Row 0 is for empty channels and holds zeros. Filled in
+    initialization of the unit, read only afterwards.}
+  LookupPackedTo8: array[0..8, Byte] of Byte;
+  LookupPackedFrom8: array[0..8, Byte] of Byte;
+
+procedure InitPackedTables;
+var
+  Count, MaxValue, Value: Integer;
 begin
-  Inc(X, 128);
-  Result := (X + X shr 8) shr 8;
+  FillChar(LookupPackedTo8, SizeOf(LookupPackedTo8), 0);
+  FillChar(LookupPackedFrom8, SizeOf(LookupPackedFrom8), 0);
+
+  for Count := 1 to 8 do
+  begin
+    MaxValue := (1 shl Count) - 1;
+    // Value * 255 / MaxValue and Value * MaxValue / 255 are never exactly half way
+    // (MaxValue and 255 are odd), so rounding is unambiguous
+    for Value := 0 to MaxValue do
+      LookupPackedTo8[Count, Value] := (Value * 255 + MaxValue shr 1) div MaxValue;
+    for Value := 0 to 255 do
+      LookupPackedFrom8[Count, Value] := (Value * MaxValue + 127) div 255;
+  end;
 end;
 
 function PFSetARGB(const PF: TPixelFormatInfo; A, R, G, B: Byte): TColor32;
 {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
-  // Rounded to the nearest value of the channel (V * RecDiv / 255 is never
-  // exactly half way), masks give 0 for empty channels
+  // Nearest values of channels, empty channels give 0
   with PF do
     Result :=
-      (RoundDiv255(A * ARecDiv) shl AShift and ABitMask) or
-      (RoundDiv255(R * RRecDiv) shl RShift and RBitMask) or
-      (RoundDiv255(G * GRecDiv) shl GShift and GBitMask) or
-      (RoundDiv255(B * BRecDiv) shl BShift and BBitMask);
+      (UInt32(LookupPackedFrom8[ABitCount, A]) shl AShift) or
+      (UInt32(LookupPackedFrom8[RBitCount, R]) shl RShift) or
+      (UInt32(LookupPackedFrom8[GBitCount, G]) shl GShift) or
+      (UInt32(LookupPackedFrom8[BBitCount, B]) shl BShift);
 end;
 
 procedure PFGetARGB(const PF: TPixelFormatInfo; Color: TColor32;
   var A, R, G, B: Byte); {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
-  // Rounded to the nearest 8-bit value (V * 255 / RecDiv is never exactly
-  // half way, RecDiv is odd)
+  // Nearest 8-bit values
   with PF do
   begin
-    A := ((Color and ABitMask shr AShift) * 255 + ARecDiv shr 1) div ARecDiv;
-    R := ((Color and RBitMask shr RShift) * 255 + RRecDiv shr 1) div RRecDiv;
-    G := ((Color and GBitMask shr GShift) * 255 + GRecDiv shr 1) div GRecDiv;
-    B := ((Color and BBitMask shr BShift) * 255 + BRecDiv shr 1) div BRecDiv;
+    A := LookupPackedTo8[ABitCount, Color and ABitMask shr AShift];
+    R := LookupPackedTo8[RBitCount, Color and RBitMask shr RShift];
+    G := LookupPackedTo8[GBitCount, Color and GBitMask shr GShift];
+    B := LookupPackedTo8[BBitCount, Color and BBitMask shr BShift];
   end;
 end;
 
-function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32;
-{$IFDEF USE_INLINE}inline;{$ENDIF}
-var
-  Rec: TColor32Rec;
+{ Same as PFGetColor32, inlined in this unit.}
+function PackedToColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32;
+  {$IFDEF USE_INLINE}inline;{$ENDIF}
 begin
-  PFGetARGB(PF, Color, Rec.A, Rec.R, Rec.G, Rec.B);
-  Result := Rec.Color;
+  with PF do
+    Result :=
+      (UInt32(LookupPackedTo8[ABitCount, Color and ABitMask shr AShift]) shl 24) or
+      (UInt32(LookupPackedTo8[RBitCount, Color and RBitMask shr RShift]) shl 16) or
+      (UInt32(LookupPackedTo8[GBitCount, Color and GBitMask shr GShift]) shl 8) or
+       UInt32(LookupPackedTo8[BBitCount, Color and BBitMask shr BShift]);
+end;
+
+function PFGetColor32(const PF: TPixelFormatInfo; Color: TColor32): TColor32;
+begin
+  Result := PackedToColor32(PF, Color);
 end;
 
 { Additional image manipulation functions (usually used internally by Imaging unit) }
@@ -2667,7 +2691,7 @@ var
   A, R, G, B: Byte;
 begin
   FillChar(Pix, SizeOf(Pix), 0);
-  // returns 64 bit color value with 16 bits for each channel
+  // Returns 64 bit color value with 16 bits for each channel
   case SrcInfo.BytesPerPixel of
     1:
       begin
@@ -2709,7 +2733,7 @@ begin
       end;
     8: Pix.Color := PColor64(Src)^;
   end;
-  // if src has no alpha, we set it to max (otherwise we would have to
+  // If src has no alpha, we set it to max (otherwise we would have to
   // test if dest has alpha or not in each ChannelToXXX function)
   if not SrcInfo.HasAlphaChannel then
     Pix.A := 65535;
@@ -3173,36 +3197,104 @@ end;
 
 { Image format conversion functions }
 
+{ True for formats with channels of at most 8 bits that ChannelToChannel
+  converts without 16-bit intermediate: packed formats of 1 and 2 bytes and
+  8-bit RGB and ARGB.}
+function IsChannel8Format(Info: PImageFormatInfo): Boolean; {$IFDEF USE_INLINE}inline;{$ENDIF}
+begin
+  Result := (Info.UsePixelFormat and (Info.BytesPerPixel <= 2)) or
+            (Info.Format in [ifR8G8B8, ifX8R8G8B8, ifA8R8G8B8]);
+end;
+
+{ Reads pixel of format accepted by IsChannel8Format as 32-bit ARGB value
+  (built with shifts). Alpha of formats without alpha channel is not set:
+  0 for packed formats, the unused byte of X8R8G8B8, 0 for R8G8B8.}
+function Channel8GetSrcPixel(Src: PByte; SrcInfo: PImageFormatInfo): TColor32;
+  {$IFDEF USE_INLINE}inline;{$ENDIF}
+begin
+  case SrcInfo.BytesPerPixel of
+    1: Result := PackedToColor32(SrcInfo.PixelFormat^, Src^);
+    2: Result := PackedToColor32(SrcInfo.PixelFormat^, PWord(Src)^);
+    3:
+      // Two loads combined in a register. Not a TColor24Rec copy: it needs
+      // a record in memory read back as a whole (slow with 32-bit Delphi,
+      // see ChannelToChannel). Not one 32-bit load: it would read a byte past
+      // the pixel, outside of the buffer for its last pixel.
+      Result := PWord(Src)^ or (UInt32(PBuffer(Src)[2]) shl 16);
+  else
+    Result := PUInt32(Src)^;
+  end;
+end;
+
+{ Writes 32-bit ARGB value to pixel of format accepted by IsChannel8Format,
+  the same as ChannelSetDstPixel (4 byte pixels get alpha also when the format
+  has none).}
+procedure Channel8SetDstPixel(Dst: PByte; DstInfo: PImageFormatInfo;
+  Color: TColor32); {$IFDEF USE_INLINE}inline;{$ENDIF}
+begin
+  case DstInfo.BytesPerPixel of
+    1: Dst^ := PFSetARGB(DstInfo.PixelFormat^, Color shr 24, Byte(Color shr 16),
+                         Byte(Color shr 8), Byte(Color));
+    2: PWord(Dst)^ := PFSetARGB(DstInfo.PixelFormat^, Color shr 24, Byte(Color shr 16),
+                                Byte(Color shr 8), Byte(Color));
+    3:
+      begin
+        PWord(Dst)^ := Word(Color);
+        PBuffer(Dst)[2] := Byte(Color shr 16);
+      end;
+  else
+    PUInt32(Dst)^ := Color;
+  end;
+end;
+
 procedure ChannelToChannel(NumPixels: NativeInt; Src, Dst: PByte; SrcInfo,
   DstInfo: PImageFormatInfo);
 var
   I: NativeInt;
   Pix64: TColor64Rec;
+  Color, OpaqueMask: TColor32;
 begin
-  // two most common conversions (RGB->ARGB and ARGB->RGB for 24/32 bit
+  // Two most common conversions (RGB->ARGB and ARGB->RGB for 24/32 bit
   // images) are made separately from general ARGB conversion to
   // make them faster
-  if (SrcInfo.BytesPerPixel = 3) and (DstInfo.BytesPerPixel = 4) then
+  if (SrcInfo.Format = ifR8G8B8) and (DstInfo.Format in [ifX8R8G8B8, ifA8R8G8B8]) then
   for I := 0 to NumPixels - 1 do
     begin
       PColor24Rec(Dst)^ := PColor24Rec(Src)^;
-      if DstInfo.HasAlphaChannel then
-        PColor32Rec(Dst).A := 255;
+      // Also the unused byte of X8R8G8B8, like the other conversions to it
+      PColor32Rec(Dst).A := 255;
       Inc(Src, SrcInfo.BytesPerPixel);
       Inc(Dst, DstInfo.BytesPerPixel);
     end
-  else
-  if (SrcInfo.BytesPerPixel = 4) and (DstInfo.BytesPerPixel = 3) then
+  else if (SrcInfo.Format in [ifX8R8G8B8, ifA8R8G8B8]) and (DstInfo.Format = ifR8G8B8) then
     for I := 0 to NumPixels - 1 do
     begin
       PColor24Rec(Dst)^ := PColor24Rec(Src)^;
       Inc(Src, SrcInfo.BytesPerPixel);
       Inc(Dst, DstInfo.BytesPerPixel);
     end
+  else if IsChannel8Format(SrcInfo) and IsChannel8Format(DstInfo) then
+  begin
+    // Channels of at most 8 bits: 8-bit intermediate is exact. Alpha is 255
+    // when the source has none, the same as in ChannelGetSrcPixel.
+    OpaqueMask := 0;
+    if not SrcInfo.HasAlphaChannel then
+      OpaqueMask := $FF000000;
+
+    for I := 0 to NumPixels - 1 do
+    begin
+      // The pixel is passed as TColor32 value: writing bytes of a TColor32Rec
+      // and reading it back is slow with 32-bit Delphi (store forwarding)
+      Color := Channel8GetSrcPixel(Src, SrcInfo) or OpaqueMask;
+      Channel8SetDstPixel(Dst, DstInfo, Color);
+      Inc(Src, SrcInfo.BytesPerPixel);
+      Inc(Dst, DstInfo.BytesPerPixel);
+    end;
+  end
   else
     for I := 0 to NumPixels - 1 do
     begin
-      // general ARGB conversion
+      // General ARGB conversion
       ChannelGetSrcPixel(Src, SrcInfo, Pix64);
       ChannelSetDstPixel(Dst, DstInfo, Pix64);
       Inc(Src, SrcInfo.BytesPerPixel);
@@ -3218,7 +3310,7 @@ var
   WideGray: Boolean;
 begin
   WideGray := IsWideGray(DstInfo);
-  // two most common conversions (R8G8B8->Gray8 nad A8R8G8B8->Gray8)
+  // Two most common conversions (R8G8B8->Gray8 nad A8R8G8B8->Gray8)
   // are made separately from general conversions to make them faster
   if (SrcInfo.BytesPerPixel in [3, 4]) and (DstInfo.Format = ifGray8) then
     for I := 0 to NumPixels - 1 do
@@ -3264,7 +3356,7 @@ begin
   begin
     ChannelGetSrcPixel(Src, SrcInfo, Pix64);
 
-    // floating point channel values are scaled to 1.0
+    // Floating point channel values are scaled to 1.0
     PixF.A := Pix64.A * OneDiv16Bit;
     PixF.R := Pix64.R * OneDiv16Bit;
     PixF.G := Pix64.G * OneDiv16Bit;
@@ -3290,7 +3382,7 @@ var
   Gray: TColor64Rec;
   Alpha: Word;
 begin
-  // two most common conversions (Gray8->Gray16 nad Gray16->Gray8)
+  // Two most common conversions (Gray8->Gray16 nad Gray16->Gray8)
   // are made separately from general conversions to make them faster
   if (SrcInfo.Format = ifGray8) and (DstInfo.Format = ifGray16) then
   begin
@@ -3307,7 +3399,7 @@ begin
     else
       for I := 0 to NumPixels - 1 do
       begin
-        // general grayscale conversion
+        // General grayscale conversion
         GrayGetSrcPixel(Src, SrcInfo, Gray, Alpha);
         GraySetDstPixel(Dst, DstInfo, Gray, Alpha);
         Inc(Src, SrcInfo.BytesPerPixel);
@@ -3323,7 +3415,7 @@ var
   Pix64: TColor64Rec;
   Alpha: Word;
 begin
-  // two most common conversions (Gray8->R8G8B8 nad Gray8->A8R8G8B8)
+  // Two most common conversions (Gray8->R8G8B8 nad Gray8->A8R8G8B8)
   // are made separately from general conversions to make them faster
   if (DstInfo.BytesPerPixel in [3, 4]) and (SrcInfo.Format = ifGray8) then
     for I := 0 to NumPixels - 1 do
@@ -3341,7 +3433,7 @@ begin
     begin
       GrayGetSrcPixel(Src, SrcInfo, Pix64, Alpha);
 
-      // most significant word of grayscale value is used for
+      // Most significant word of grayscale value is used for
       // each channel and alpha channel is set to Alpha
       Pix64.R := Pix64.A;
       Pix64.G := Pix64.A;
@@ -3368,7 +3460,7 @@ begin
   for I := 0 to NumPixels - 1 do
   begin
     GrayGetSrcPixel(Src, SrcInfo, Gray, Alpha);
-    // grayscale value scaled to 0..1 is used for each channel
+    // Grayscale value scaled to 0..1 is used for each channel
     // and alpha channel is set to Alpha. More precise and slower
     // computation is needed only for formats with more than 16 bits of gray.
     if WideGray then
@@ -3395,7 +3487,7 @@ var
 begin
   FillGrayscalePalette(DstPal, DstInfo.PaletteEntries);
   Shift := Log2Int(DstInfo.PaletteEntries);
-  // most common conversion (Gray8->Index8)
+  // Most common conversion (Gray8->Index8)
   // is made separately from general conversions to make it faster
   if (SrcInfo.Format = ifGray8) and (DstInfo.Format = ifIndex8) then
     for I := 0 to NumPixels - 1 do
@@ -3407,7 +3499,7 @@ begin
   else
     for I := 0 to NumPixels - 1 do
     begin
-      // gray value is read from src and index to precomputed
+      // Gray value is read from src and index to precomputed
       // grayscale palette is computed and written to dst
       // (we assume here that there will be no more than 65536 palette
       // entries in dst format, gray value is shifted so the highest
@@ -3428,7 +3520,7 @@ var
 begin
   for I := 0 to NumPixels - 1 do
   begin
-    // general floating point conversion
+    // General floating point conversion
     FloatGetSrcPixel(Src, SrcInfo, PixF);
     FloatSetDstPixel(Dst, DstInfo, PixF);
     Inc(Src, SrcInfo.BytesPerPixel);
@@ -3448,7 +3540,7 @@ begin
     FloatGetSrcPixel(Src, SrcInfo, PixF);
     ClampFloatPixel(PixF);
 
-    // floating point channel values are scaled to 1.0
+    // Floating point channel values are scaled to 1.0
     Pix64.A := ClampToWord(Round(PixF.A * 65535));
     Pix64.R := ClampToWord(Round(PixF.R * 65535));
     Pix64.G := ClampToWord(Round(PixF.G * 65535));
@@ -3476,7 +3568,7 @@ begin
     FloatGetSrcPixel(Src, SrcInfo, PixF);
     ClampFloatPixel(PixF);
 
-    // alpha is saved from source pixel to Alpha,
+    // Alpha is saved from source pixel to Alpha,
     // Gray value is computed and scaled to 64 bits. More precise and slower
     // computation is needed only for formats with more than 16 bits of gray.
     Alpha := ClampToWord(Round(PixF.A * 65535.0));
@@ -3506,7 +3598,7 @@ procedure IndexToIndex(NumPixels: NativeInt; Src, Dst: PByte; SrcInfo,
 var
   I: NativeInt;
 begin
-  // there is only one indexed format now, so it is just a copy
+  // There is only one indexed format now, so it is just a copy
   for I := 0 to NumPixels - 1 do
   begin
     Dst^ := Src^;
@@ -3524,7 +3616,7 @@ var
   Pix64: TColor64Rec;
   Idx: UInt32;
 begin
-  // two most common conversions (Index8->R8G8B8 nad Index8->A8R8G8B8)
+  // Two most common conversions (Index8->R8G8B8 nad Index8->A8R8G8B8)
   // are made separately from general conversions to make them faster
   if (SrcInfo.Format = ifIndex8) and (DstInfo.Format in [ifR8G8B8, ifA8R8G8B8]) then
     for I := 0 to NumPixels - 1 do
@@ -3543,7 +3635,7 @@ begin
   else
     for I := 0 to NumPixels - 1 do
     begin
-      // index to palette is read from source and color
+      // Index to palette is read from source and color
       // is retrieved from palette entry. Color is then
       // scaled to 16bits and written to dest
       IndexGetSrcPixel(Src, SrcInfo, Idx);
@@ -3568,7 +3660,7 @@ var
   Alpha: Word;
   Idx: UInt32;
 begin
-  // most common conversion (Index8->Gray8)
+  // Most common conversion (Index8->Gray8)
   // is made separately from general conversions to make it faster
   if (SrcInfo.Format = ifIndex8) and (DstInfo.Format = ifGray8) then
   begin
@@ -3583,7 +3675,7 @@ begin
   else
     for I := 0 to NumPixels - 1 do
     begin
-      // index to palette is read from source and color
+      // Index to palette is read from source and color
       // is retrieved from palette entry. Color is then
       // transformed to grayscale value scaled to 64 bits
       IndexGetSrcPixel(Src, SrcInfo, Idx);
@@ -3605,7 +3697,7 @@ var
 begin
   for I := 0 to NumPixels - 1 do
   begin
-    // index to palette is read from source and color
+    // Index to palette is read from source and color
     // is retrieved from palette entry. Color is then
     // scaled to 0..1 and written to dest
     IndexGetSrcPixel(Src, SrcInfo, Idx);
@@ -4541,6 +4633,24 @@ begin
   PColor32Rec(Bits).B := ClampToByte(Round(Color.B * 255.0));
 end;
 
+function GetPixel32Packed(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32): TColor32Rec;
+begin
+  if Info.BytesPerPixel = 1 then
+    Result.Color := PackedToColor32(Info.PixelFormat^, PByte(Bits)^)
+  else
+    Result.Color := PackedToColor32(Info.PixelFormat^, PWord(Bits)^);
+  if not Info.HasAlphaChannel then
+    Result.A := $FF;
+end;
+
+procedure SetPixel32Packed(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32; const Color: TColor32Rec);
+begin
+  if Info.BytesPerPixel = 1 then
+    PByte(Bits)^ := PFSetARGB(Info.PixelFormat^, Color.A, Color.R, Color.G, Color.B)
+  else
+    PWord(Bits)^ := PFSetARGB(Info.PixelFormat^, Color.A, Color.R, Color.G, Color.B);
+end;
+
 function GetPixel32Channel8Bit(Bits: Pointer; Info: PImageFormatInfo; Palette: PPalette32): TColor32Rec;
 begin
   case Info.Format of
@@ -4666,6 +4776,8 @@ begin
 end;
 
 initialization
+  InitPackedTables;
+
   // Initialize default sampling filter function pointers and radii
   SamplingFilterFunctions[sfNearest]    := FilterNearest;
   SamplingFilterFunctions[sfLinear]     := FilterLinear;

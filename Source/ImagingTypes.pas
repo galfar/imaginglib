@@ -324,7 +324,6 @@ type
     ABitCount, RBitCount, GBitCount, BBitCount: Byte;
     ABitMask, RBitMask, GBitMask, BBitMask: UInt32;
     AShift, RShift, GShift, BShift: Byte;
-    ARecDiv, RRecDiv, GRecDiv, BRecDiv: Byte;
   end;
   PPixelFormatInfo = ^TPixelFormatInfo;
 

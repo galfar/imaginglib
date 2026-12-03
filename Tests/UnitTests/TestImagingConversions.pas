@@ -50,6 +50,7 @@ type
     procedure TestConvertImageIntoSameAsConvertImage;
     procedure TestDefaultFormat;
     procedure TestFloatClamping;
+    procedure TestX8R8G8B8UnusedByte;
   end;
 
   { Conversions to indexed format. Conversions from it are in the matrix.}
@@ -68,6 +69,15 @@ type
     procedure TestBinaryKeepsTwoLevels;
     procedure TestColorBlockFormatsKeepFlatBlocks;
     procedure TestGrayBlockFormatsKeepFlatBlocks;
+  end;
+
+  { Conversions from and to packed formats (R5G6B5, A4R4G4B4, ...): each
+    channel must be the nearest value, not just within one step.}
+  TTestConversionPacked = class(TImagingTestCase)
+  published
+    procedure TestFromPacked;
+    procedure TestToPacked;
+    procedure TestPackedToPacked;
   end;
 
 implementation
@@ -921,6 +931,32 @@ begin
   end;
 end;
 
+procedure TTestConversionMatrix.TestX8R8G8B8UnusedByte;
+const
+  SrcFormats: array[0..2] of TImageFormat = (ifR8G8B8, ifR5G6B5, ifX1R5G5B5);
+var
+  S, I: Integer;
+  Src, Dst: TImageData;
+begin
+  // Sources without alpha give 255 in the unused byte, whatever path
+  // converts them
+  InitImage(Src);
+  InitImage(Dst);
+  try
+    for S := 0 to High(SrcFormats) do
+    begin
+      CheckTrue(NewImage(7, 3, SrcFormats[S], Src), 'NewImage');
+      CheckTrue(ConvertImageInto(Src, Dst, ifX8R8G8B8), 'ConvertImageInto');
+      for I := 0 to GetPixelCount(Dst) - 1 do
+        CheckEquals(255, PColor32RecBuffer(Dst.Bits)[I].A,
+                    Fmt('%s -> X8R8G8B8: unused byte of pixel %d', [GetFormatName(SrcFormats[S]), I]));
+    end;
+  finally
+    FreeImage(Src);
+    FreeImage(Dst);
+  end;
+end;
+
 procedure TTestConversionMatrix.TestFloatClamping;
 const
   Values: array[0..6] of Single = (-0.5, 1.5, 100.0, -3.0, 0.5, 2.0, 0.0);
@@ -1502,8 +1538,225 @@ begin
   end;
 end;
 
+{ TTestConversionPacked }
+
+type
+  TPackedFormats = array of TImageFormat;
+
+function GetPackedFormats: TPackedFormats;
+var
+  F: TImageFormat;
+  Info: TImageFormatInfo;
+begin
+  Result := nil;
+  for F := Low(TImageFormat) to High(TImageFormat) do
+  begin
+    if (F <> ifDefault) and GetImageFormatInfo(F, Info) and Info.UsePixelFormat then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := F;
+    end;
+  end;
+end;
+
+{ Makes image with every pixel value of packed format.}
+procedure MakeAllPackedValues(Format: TImageFormat; var Image: TImageData);
+var
+  I, Count, BytesPerPixel: Integer;
+  Info: TImageFormatInfo;
+begin
+  GetImageFormatInfo(Format, Info);
+  BytesPerPixel := Info.BytesPerPixel;
+  Count := 1 shl (8 * BytesPerPixel);
+  NewImage(256, Count div 256, Format, Image);
+  for I := 0 to Count - 1 do
+  begin
+    if BytesPerPixel = 1 then
+      PBuffer(Image.Bits)[I] := I
+    else
+      PWordBuffer(Image.Bits)[I] := I;
+  end;
+end;
+
+function ReadPacked(const Image: TImageData; BytesPerPixel, Index: Integer): UInt32;
+begin
+  if BytesPerPixel = 1 then
+    Result := PBuffer(Image.Bits)[Index]
+  else
+    Result := PWordBuffer(Image.Bits)[Index];
+end;
+
+{ Nearest 8-bit value of channel with Count bits.}
+function ExpandChannel(Value: UInt32; Count: Integer): UInt32;
+begin
+  Result := Round(Value * 255 / ((1 shl Count) - 1));
+end;
+
+{ Nearest value with Count bits of 8-bit channel.}
+function ReduceChannel(Value: UInt32; Count: Integer): UInt32;
+begin
+  Result := Round(Value * ((1 shl Count) - 1) / 255);
+end;
+
+procedure TTestConversionPacked.TestFromPacked;
+const
+  DstFormats: array[0..2] of TImageFormat = (ifA8R8G8B8, ifX8R8G8B8, ifR8G8B8);
+var
+  Formats: TPackedFormats;
+  F, D, I, DstBpp: Integer;
+  SrcInfo, DstInfo: TImageFormatInfo;
+  Src, Dst: TImageData;
+  Value, Expected, Actual, Mask: UInt32;
+begin
+  Formats := GetPackedFormats;
+  CheckTrue(Length(Formats) >= 7, 'Packed formats found');
+  InitImage(Src);
+  InitImage(Dst);
+  try
+    for F := 0 to High(Formats) do
+    begin
+      GetImageFormatInfo(Formats[F], SrcInfo);
+      MakeAllPackedValues(Formats[F], Src);
+
+      for D := 0 to High(DstFormats) do
+      begin
+        CheckTrue(ConvertImageInto(Src, Dst, DstFormats[D]), 'ConvertImageInto');
+        GetImageFormatInfo(DstFormats[D], DstInfo);
+        DstBpp := DstInfo.BytesPerPixel;
+        // R8G8B8 has no alpha byte, X8R8G8B8 gets alpha of the source
+        Mask := $FFFFFFFF;
+        if DstBpp = 3 then
+          Mask := $00FFFFFF;
+
+        for I := 0 to GetPixelCount(Src) - 1 do
+        begin
+          Value := ReadPacked(Src, SrcInfo.BytesPerPixel, I);
+          with SrcInfo.PixelFormat^ do
+          begin
+            Expected :=
+              (ExpandChannel(Value and RBitMask shr RShift, RBitCount) shl 16) or
+              (ExpandChannel(Value and GBitMask shr GShift, GBitCount) shl 8) or
+              ExpandChannel(Value and BBitMask shr BShift, BBitCount);
+            if ABitCount > 0 then
+              Expected := Expected or (ExpandChannel(Value and ABitMask shr AShift, ABitCount) shl 24)
+            else
+              Expected := Expected or $FF000000;
+          end;
+
+          Actual := 0;
+          Move(PBuffer(Dst.Bits)[NativeInt(I) * DstBpp], Actual, DstBpp);
+          if Actual <> Expected and Mask then
+            Fail(Fmt('%s -> %s: pixel %x gives %.8x, expected %.8x',
+                     [GetFormatName(Formats[F]), GetFormatName(DstFormats[D]),
+                      Value, Actual, Expected and Mask]));
+        end;
+      end;
+    end;
+  finally
+    FreeImage(Src);
+    FreeImage(Dst);
+  end;
+end;
+
+procedure TTestConversionPacked.TestToPacked;
+const
+  SrcFormats: array[0..2] of TImageFormat = (ifA8R8G8B8, ifX8R8G8B8, ifR8G8B8);
+var
+  Formats: TPackedFormats;
+  F, S, V, SrcBpp: Integer;
+  SrcInfo, DstInfo: TImageFormatInfo;
+  Src, Dst: TImageData;
+  Expected, Actual: UInt32;
+begin
+  Formats := GetPackedFormats;
+  InitImage(Src);
+  InitImage(Dst);
+  try
+    for S := 0 to High(SrcFormats) do
+    begin
+      // All channels of pixel V have value V, also the unused byte of X8R8G8B8
+      NewImage(256, 1, SrcFormats[S], Src);
+      GetImageFormatInfo(SrcFormats[S], SrcInfo);
+      SrcBpp := SrcInfo.BytesPerPixel;
+      for V := 0 to 255 do
+        FillChar(PBuffer(Src.Bits)[V * SrcBpp], SrcBpp, V);
+
+      for F := 0 to High(Formats) do
+      begin
+        GetImageFormatInfo(Formats[F], DstInfo);
+        CheckTrue(ConvertImageInto(Src, Dst, Formats[F]), 'ConvertImageInto');
+
+        for V := 0 to 255 do
+        begin
+          with DstInfo.PixelFormat^ do
+          begin
+            Expected :=
+              (ReduceChannel(V, RBitCount) shl RShift) or
+              (ReduceChannel(V, GBitCount) shl GShift) or
+              (ReduceChannel(V, BBitCount) shl BShift);
+            // Source without alpha is opaque
+            if SrcFormats[S] = ifA8R8G8B8 then
+              Expected := Expected or (ReduceChannel(V, ABitCount) shl AShift)
+            else
+              Expected := Expected or ABitMask;
+          end;
+
+          Actual := ReadPacked(Dst, DstInfo.BytesPerPixel, V);
+          if Actual <> Expected then
+            Fail(Fmt('%s -> %s: value %d gives %x, expected %x',
+                     [GetFormatName(SrcFormats[S]), GetFormatName(Formats[F]),
+                      V, Actual, Expected]));
+        end;
+      end;
+    end;
+  finally
+    FreeImage(Src);
+    FreeImage(Dst);
+  end;
+end;
+
+procedure TTestConversionPacked.TestPackedToPacked;
+var
+  Formats: TPackedFormats;
+  S, D: Integer;
+  Src, Direct, Argb, TwoSteps: TImageData;
+begin
+  // Packed channels have at most 8 bits, so conversion through A8R8G8B8
+  // gives the nearest values too
+  Formats := GetPackedFormats;
+  InitImage(Src);
+  InitImage(Direct);
+  InitImage(Argb);
+  InitImage(TwoSteps);
+  try
+    for S := 0 to High(Formats) do
+    begin
+      MakeAllPackedValues(Formats[S], Src);
+      CheckTrue(ConvertImageInto(Src, Argb, ifA8R8G8B8), 'ConvertImageInto ARGB');
+
+      for D := 0 to High(Formats) do
+      begin
+        if D = S then
+          Continue;
+
+        CheckTrue(ConvertImageInto(Src, Direct, Formats[D]), 'ConvertImageInto');
+        CheckTrue(ConvertImageInto(Argb, TwoSteps, Formats[D]), 'ConvertImageInto from ARGB');
+        CheckTrue(CompareMem(Direct.Bits, TwoSteps.Bits, Direct.Size),
+                  Fmt('%s -> %s same as through A8R8G8B8',
+                      [GetFormatName(Formats[S]), GetFormatName(Formats[D])]));
+      end;
+    end;
+  finally
+    FreeImage(Src);
+    FreeImage(Direct);
+    FreeImage(Argb);
+    FreeImage(TwoSteps);
+  end;
+end;
+
 initialization
   RegisterImagingTest(TTestConversionMatrix);
   RegisterImagingTest(TTestConversionIndexed);
   RegisterImagingTest(TTestConversionSpecial);
+  RegisterImagingTest(TTestConversionPacked);
 end.
