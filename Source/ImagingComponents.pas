@@ -920,8 +920,10 @@ const
   // Data format of opaque images that LCL bitmaps are created from. LCL GTK3
   // before Lazarus 5.0 creates bitmaps right only from data with alpha
   // (no alpha byte is read from a wrong position), opaque images get alpha
-  // 255 there.
-{$IF Defined(LCLGTK3) and (LCL_FULLVERSION < 5000000)}
+  // 255 there. LCL Cocoa (Lazarus 4.8) ignores channel shifts of raw images
+  // without alpha and reads X8R8G8B8 data with red and blue swapped, opaque
+  // images get alpha 255 there too.
+{$IF (Defined(LCLGTK3) and (LCL_FULLVERSION < 5000000)) or Defined(LCLcocoa)}
   OpaqueBitmapFormat = ifA8R8G8B8;
 {$ELSE}
   OpaqueBitmapFormat = ifX8R8G8B8;
@@ -956,7 +958,7 @@ begin
 {$IFDEF COMPONENT_SET_LCL}
   // LCL bitmaps are created from 32 bit data: with alpha channel only
   // when the image has alpha, X8R8G8B8 is described without alpha
-  // (see OpaqueBitmapFormat for LCL GTK3 before Lazarus 5.0)
+  // (see OpaqueBitmapFormat for LCL GTK3 before Lazarus 5.0 and LCL Cocoa)
   if (Data.Format = ifA8R8G8B8) or DataHasAlpha(Data, Info) then
     Result := ifA8R8G8B8
   else
@@ -1447,11 +1449,6 @@ begin
 end;
 {$IFEND}
 
-{$IF Defined(LCLcocoa)}
-type
-  TCocoaContextAccess = class(TCocoaContext);
-{$IFEND}
-
 { Draws image in one of DirectDisplayFormats, rectangles are already clipped.}
 procedure DrawDisplayData(DstCanvas: TCanvas; const DstRect: TRect; const ImageData: TImageData;
   const SrcRect: TRect);
@@ -1510,7 +1507,9 @@ begin
 end;
 {$ELSEIF Defined(LCLcocoa)}
 var
-  Context: TCocoaContext;
+  // Not typed as TCocoaContext: its fields are Objective-C classes, which FPC 3.2
+  // cannot write as DWARF3 debug info (internal error 200609171 with -gw3)
+  Context: TObject;
   CG: CGContextRef;
   SrcWidth, SrcHeight: Integer;
   ColorSpace: CGColorSpaceRef;
@@ -1521,7 +1520,7 @@ begin
   if Context = nil then
     Exit;
 
-  CG := Context.CGContext;
+  CG := TCocoaContext(Context).CGContext;
   SrcWidth := RectWidth(SrcRect);
   SrcHeight := RectHeight(SrcRect);
 
@@ -1554,7 +1553,8 @@ begin
   end;
 
   // Canvas of TBitmap needs to know its pixels have changed
-  TCocoaContextAccess(Context).AttachedBitmap_SetModified;
+  if (Context is TCocoaBitmapContext) and (TCocoaBitmapContext(Context).Bitmap <> nil) then
+    TCocoaBitmapContext(Context).Bitmap.SetModified;
 end;
 {$ELSE}
 var
