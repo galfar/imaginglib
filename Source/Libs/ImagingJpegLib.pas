@@ -322,7 +322,7 @@ procedure JpegError(CInfo: j_common_ptr);
   procedure RaiseError;
   var
     // Current FPC trunk 3.3.x switched PasJpeg for some reason to ShortStrings
-    Buffer: {$IF Defined(JPEG_USE_FPC) and (FPC_FULLVERSION >= 30300)}shortstring
+    Buffer: {$IF Defined(JPEG_USE_FPC) and (FPC_FULLVERSION >= 30204)}shortstring
             {$ELSE}AnsiString
             {$IFEND};
   begin
